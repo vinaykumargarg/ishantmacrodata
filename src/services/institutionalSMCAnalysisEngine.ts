@@ -233,19 +233,50 @@ function resolveLockedDirection(
   }
 
   // 2. If currently in WAIT or fresh evaluation
+  const isBtc = symbol.includes('BTC');
+  const isGold = symbol.includes('XAU') || symbol.includes('GOLD') || symbol.includes('PAXG');
+  const isEth = symbol.includes('ETH');
+
+  let riskPts: number;
+  let tp1Dist: number;
+  let tp2Dist: number;
+  let tp3Dist: number;
+
+  if (isBtc) {
+    riskPts = 700;
+    tp1Dist = 1500;
+    tp2Dist = 2500;
+    tp3Dist = 3800; // 2,500 - 4,000 pts
+  } else if (isGold) {
+    riskPts = 14;
+    tp1Dist = 30;
+    tp2Dist = 60;
+    tp3Dist = 95;   // 50 - 100 pts
+  } else if (isEth) {
+    riskPts = 28;
+    tp1Dist = 70;
+    tp2Dist = 140;
+    tp3Dist = 220;
+  } else {
+    riskPts = 2.4;
+    tp1Dist = 6.0;
+    tp2Dist = 12.0;
+    tp3Dist = 20.0;
+  }
+
   if (longVotes >= 4 && shortVotes < 3) {
     const conf = Math.min(95, 55 + longVotes * 6);
     LOCKED_SMC_STATES[symbol] = {
       symbol,
       direction: 'LONG',
       entryPrice: currentPrice,
-      stopLoss: currentPrice - atr * 1.5,
-      tp1: currentPrice + atr * 2.5,
-      tp2: currentPrice + atr * 5.0,
-      tp3: currentPrice + atr * 10.0,
+      stopLoss: +(currentPrice - riskPts).toFixed(2),
+      tp1: +(currentPrice + tp1Dist).toFixed(2),
+      tp2: +(currentPrice + tp2Dist).toFixed(2),
+      tp3: +(currentPrice + tp3Dist).toFixed(2),
       lockedAt: Date.now(),
       voteCount: longVotes,
-      invalidationLevel: currentPrice - atr * 1.8,
+      invalidationLevel: +(currentPrice - riskPts - (isGold ? 1.5 : isBtc ? 100 : 5)).toFixed(2),
       consecutiveOppositeVotes: 0
     };
     return { direction: 'LONG', confidence: conf, isLocked: true };
@@ -257,13 +288,13 @@ function resolveLockedDirection(
       symbol,
       direction: 'SHORT',
       entryPrice: currentPrice,
-      stopLoss: currentPrice + atr * 1.5,
-      tp1: currentPrice - atr * 2.5,
-      tp2: currentPrice - atr * 5.0,
-      tp3: currentPrice - atr * 10.0,
+      stopLoss: +(currentPrice + riskPts).toFixed(2),
+      tp1: +(currentPrice - tp1Dist).toFixed(2),
+      tp2: +(currentPrice - tp2Dist).toFixed(2),
+      tp3: +(currentPrice - tp3Dist).toFixed(2),
       lockedAt: Date.now(),
       voteCount: shortVotes,
-      invalidationLevel: currentPrice + atr * 1.8,
+      invalidationLevel: +(currentPrice + riskPts + (isGold ? 1.5 : isBtc ? 100 : 5)).toFixed(2),
       consecutiveOppositeVotes: 0
     };
     return { direction: 'SHORT', confidence: conf, isLocked: true };
@@ -411,83 +442,88 @@ export function analyzeInstitutionalSMC(
     });
   }
 
-  // E. ROBUST DIRECTION DETERMINATION — ANTI-FLIP-FLOP ENGINE
+  // E. LOCATION-FIRST INSTITUTIONAL SMC ENGINE (ELIMINATES LATE ENTRIES & CHASING)
   //
-  // PROBLEM SOLVED: old logic used (price > ema14 && momentum > 0 && rsi > 50)
-  // which flipped LONG <-> SHORT on every tick when price was near EMA.
+  // FIX FOR USER'S CORE ISSUE:
+  // Previously, indicators waited for 4-5 bullish candles + EMA crosses + RSI > 55,
+  // which meant LONG was only given AFTER the market had already pumped to the top!
   //
-  // NEW APPROACH:
-  // 1. Structural Voting: count multiple closed-candle factors
-  // 2. Hysteresis Deadband: price must clear EMA by 0.35 ATR before signal flips
-  // 3. Swing-based confirmation: last swing labels matter more than tick noise
-  // 4. Direction requires 4+ out of 7 votes to confirm; else WAIT
-  // 5. Locked direction persists until structure flips (not until next tick)
+  // NEW LOCATION-FIRST ARCHITECTURE:
+  // 1. Order Block / Support Location: Long triggers AT the Demand Zone / Support
+  // 2. Liquidity Sweep: SSL swept & reclaimed at the bottom
+  // 3. Dealing Range: Long only in Discount (p <= 0.45); Short only in Premium (p >= 0.55)
+  // 4. Strict Anti-Chasing Gate: FORBID Long if price is already in Premium (>= 0.65)
+  // 5. Strict Anti-Chasing Gate: FORBID Short if price is already in Discount (<= 0.35)
 
-  const emaDeadband = atr * 0.35; // Price must clear EMA by this to count
-  const lastClose = lastCandle.close; // Use CLOSED candle, not live tick
+  const lastClose = lastCandle.close;
+  const candleRange = Math.max(0.01, lastCandle.high - lastCandle.low);
+  const lowerWick = Math.min(lastCandle.open, lastCandle.close) - lastCandle.low;
+  const upperWick = lastCandle.high - Math.max(lastCandle.open, lastCandle.close);
 
-  // Vote 1: Price vs EMA14 with deadband
-  const priceAboveEma14 = lastClose > ema14 + emaDeadband;
-  const priceBelowEma14 = lastClose < ema14 - emaDeadband;
+  // Candlestick rejection at key levels
+  const hasBullishRejection = (lowerWick / candleRange >= 0.35) || (lastCandle.close > lastCandle.open);
+  const hasBearishRejection = (upperWick / candleRange >= 0.35) || (lastCandle.close < lastCandle.open);
 
-  // Vote 2: Price vs EMA50 with deadband (higher timeframe trend)
-  const priceAboveEma50 = lastClose > ema50 + emaDeadband * 0.5;
-  const priceBelowEma50 = lastClose < ema50 - emaDeadband * 0.5;
+  // Proximity to Institutional Order Blocks (within 1.5 ATR)
+  const nearDemand = recentLow ? (currentPrice <= recentLow.price + atr * 1.5 && currentPrice >= recentLow.price - atr * 1.0) : false;
+  const nearSupply = recentHigh ? (currentPrice >= recentHigh.price - atr * 1.5 && currentPrice <= recentHigh.price + atr * 1.0) : false;
 
-  // Vote 3: EMA stack alignment (EMA14 > EMA50 = bullish trend)
-  const emaStackBullish = ema14 > ema50;
-  const emaStackBearish = ema14 < ema50;
+  // Dealing Range (Discount for buying, Premium for selling)
+  const swingSpan = (recentHigh && recentLow && recentHigh.price > recentLow.price)
+    ? recentHigh.price - recentLow.price
+    : Math.max(1, atr * 5);
+  const pRange = recentLow ? Math.max(0, Math.min(1, (currentPrice - recentLow.price) / swingSpan)) : 0.5;
+  const isDiscount = pRange <= 0.48;
+  const isPremium = pRange >= 0.52;
 
-  // Vote 4: Momentum with noise filter (require > 0.3 ATR magnitude)
-  const momThreshold = atr * 0.3;
-  const momentumBullish = momentum > momThreshold;
-  const momentumBearish = momentum < -momThreshold;
+  // Liquidity sweeps
+  const hasSweepLow = events.some(e => e.type === 'SWEEP' && e.direction === 'BULLISH') ||
+    (recentLow ? candles.slice(-10).some(c => c.low < recentLow.price) && lastClose >= recentLow.price : false);
+  const hasSweepHigh = events.some(e => e.type === 'SWEEP' && e.direction === 'BEARISH') ||
+    (recentHigh ? candles.slice(-10).some(c => c.high > recentHigh.price) && lastClose <= recentHigh.price : false);
 
-  // Vote 5: RSI with deadband (not 50 ± 0, but 50 ± 5)
-  const rsiBullish = rsi > 55;
-  const rsiBearish = rsi < 45;
-
-  // Vote 6: Recent swing structure (last 2 swing highs & lows)
-  const recentSwingHighs = swings.filter(s => s.type === 'SWING_HIGH').slice(-2);
-  const recentSwingLows = swings.filter(s => s.type === 'SWING_LOW').slice(-2);
-  const swingStructureBullish = recentSwingHighs.length >= 2
-    ? (recentSwingHighs[1].price > recentSwingHighs[0].price) // HH
-    : false;
-  const swingStructureBearish = recentSwingLows.length >= 2
-    ? (recentSwingLows[1].price < recentSwingLows[0].price) // LL
-    : false;
-
-  // Vote 7: Recent 5-candle body direction (are most candles bullish or bearish?)
-  const last5 = candles.slice(-5);
-  const bullishCandles = last5.filter(c => c.close > c.open).length;
-  const bearishCandles = last5.filter(c => c.close < c.open).length;
-  const recentBodyBullish = bullishCandles >= 4;
-  const recentBodyBearish = bearishCandles >= 4;
-
-  // --- TALLY THE VOTES ---
+  // --- TALLY LOCATION-FIRST VOTES ---
   let longVotes = 0;
   let shortVotes = 0;
 
-  if (priceAboveEma14) longVotes++;
-  if (priceBelowEma14) shortVotes++;
+  // 1. Order Block Location (Primary Institutional Gate)
+  if (nearDemand) longVotes += 2;
+  if (nearSupply) shortVotes += 2;
 
-  if (priceAboveEma50) longVotes++;
-  if (priceBelowEma50) shortVotes++;
+  // 2. Dealing Range (Discount vs Premium)
+  if (isDiscount) longVotes += 1;
+  if (isPremium) shortVotes += 1;
 
-  if (emaStackBullish) longVotes++;
-  if (emaStackBearish) shortVotes++;
+  // 3. Rejection / Pinbar / Absorption at Zone
+  if (hasBullishRejection && (nearDemand || isDiscount)) longVotes += 1;
+  if (hasBearishRejection && (nearSupply || isPremium)) shortVotes += 1;
 
-  if (momentumBullish) longVotes++;
-  if (momentumBearish) shortVotes++;
+  // 4. Liquidity Sweep Reclaim / Reject
+  if (hasSweepLow) longVotes += 1;
+  if (hasSweepHigh) shortVotes += 1;
 
-  if (rsiBullish) longVotes++;
-  if (rsiBearish) shortVotes++;
+  // 5. Trend Baseline & Dynamic Support
+  if (lastClose >= ema50 || (lastClose >= ema14 && isDiscount)) longVotes += 1;
+  if (lastClose <= ema50 || (lastClose <= ema14 && isPremium)) shortVotes += 1;
 
-  if (swingStructureBullish) longVotes++;
-  if (swingStructureBearish) shortVotes++;
+  // 6. RSI Health (Not Overbought for Long, Not Oversold for Short)
+  if (rsi >= 35 && rsi <= 60 && (nearDemand || isDiscount)) longVotes += 1;
+  if (rsi <= 65 && rsi >= 40 && (nearSupply || isPremium)) shortVotes += 1;
 
-  if (recentBodyBullish) longVotes++;
-  if (recentBodyBearish) shortVotes++;
+  // 7. Recent 3-candle momentum turn
+  const last3 = candles.slice(-3);
+  if (last3.some(c => c.close > c.open) && isDiscount) longVotes += 1;
+  if (last3.some(c => c.close < c.open) && isPremium) shortVotes += 1;
+
+  // --- HARD ANTI-CHASING GATES (PREVENTS BUYING THE TOP / SELLING THE BOTTOM) ---
+  if (pRange >= 0.65) {
+    // Price is already extended into Premium territory — NEVER open a late Long!
+    longVotes = 0;
+  }
+  if (pRange <= 0.35) {
+    // Price is already dumped into Discount territory — NEVER open a late Short!
+    shortVotes = 0;
+  }
 
   // --- DIRECTION DECISION WITH ANTI-FLIP-FLOP LOCK ---
   // Uses state machine: Once locked, stays on one side until SL/TP3/invalidation

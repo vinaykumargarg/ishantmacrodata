@@ -373,12 +373,32 @@ function analystAN1_SMC(tfBiases: TFBias[]): AnalystOutput {
     return { id: 'AN1', name: 'SMC Structure', stance: 'NEUTRAL', strength: 0, evidence: ['Insufficient TF data'], dataStatus: 'MISSING', abstain: true, abstainReason: 'MTF data missing' };
   }
 
-  const bullCount = [daily, h4, h1, m15].filter(t => t?.bias === 'BULLISH').length;
-  const bearCount = [daily, h4, h1, m15].filter(t => t?.bias === 'BEARISH').length;
+  // Location-First SMC Architecture:
+  // Detect Demand/Supply Order Blocks and Liquidity Sweeps early AT THE ZONES,
+  // preventing late entries after the market has already pumped/dumped.
+  const hasDemandOB = [h4, h1, m15].some(t => t?.orderBlock?.type === 'BULLISH');
+  const hasSupplyOB = [h4, h1, m15].some(t => t?.orderBlock?.type === 'BEARISH');
+  const hasSweep = [daily, h4, h1, m15].some(t => t?.sweepDetected);
   const sweepEvidence = [daily, h4, h1, m15].filter(t => t?.sweepDetected).map(t => `${t!.tf} sweep`);
 
-  const stance: AnalystOutput['stance'] = bullCount >= 3 ? 'LONG' : bearCount >= 3 ? 'SHORT' : 'NEUTRAL';
-  const strength = Math.min(1, (Math.max(bullCount, bearCount)) / 4);
+  const htfBullish = daily.bias === 'BULLISH' || h4.bias === 'BULLISH';
+  const htfBearish = daily.bias === 'BEARISH' || h4.bias === 'BEARISH';
+
+  let stance: AnalystOutput['stance'] = 'NEUTRAL';
+  let strength = 0.5;
+
+  if (htfBullish && (hasDemandOB || hasSweep || m15?.bias === 'BULLISH')) {
+    stance = 'LONG';
+    strength = 0.85;
+  } else if (htfBearish && (hasSupplyOB || hasSweep || m15?.bias === 'BEARISH')) {
+    stance = 'SHORT';
+    strength = 0.85;
+  } else {
+    const bullCount = [daily, h4, h1, m15].filter(t => t?.bias === 'BULLISH').length;
+    const bearCount = [daily, h4, h1, m15].filter(t => t?.bias === 'BEARISH').length;
+    stance = bullCount >= 3 ? 'LONG' : bearCount >= 3 ? 'SHORT' : 'NEUTRAL';
+    strength = Math.min(1, (Math.max(bullCount, bearCount)) / 4);
+  }
 
   return {
     id: 'AN1', name: 'SMC Structure',
@@ -388,8 +408,10 @@ function analystAN1_SMC(tfBiases: TFBias[]): AnalystOutput {
       `4H: ${h4.bias} (${h4.lastBOS})`,
       `1H: ${h1.bias}`,
       m15 ? `15M: ${m15.bias}` : '15M: —',
+      hasDemandOB ? 'Demand OB active (Location valid)' : '',
+      hasSupplyOB ? 'Supply OB active (Location valid)' : '',
       ...sweepEvidence.length ? [`Sweeps: ${sweepEvidence.join(', ')}`] : []
-    ],
+    ].filter(Boolean),
     dataStatus: 'REAL',
     abstain: false
   };
@@ -404,32 +426,43 @@ function analystAN2_Momentum(candles15m: CandleOHLC[], candles1h: CandleOHLC[]):
   const rsi15 = rsi(candles15m);
   const rsi1h = candles1h.length >= 14 ? rsi(candles1h) : 50;
 
-  // Displacement: last 3 candles range vs ATR
-  const last3 = candles15m.slice(-3);
-  const displacement = last3.reduce((s, c) => s + (c.high - c.low), 0) / 3;
-  const dispRatio = displacement / atr15;
+  const lastCandle = candles15m[candles15m.length - 1];
+  const cRange = Math.max(0.01, lastCandle.high - lastCandle.low);
+  const lowerWick = Math.min(lastCandle.open, lastCandle.close) - lastCandle.low;
+  const upperWick = lastCandle.high - Math.max(lastCandle.open, lastCandle.close);
 
-  // ADX proxy: trend strength from last 14 candles
-  const e14arr = ema(candles15m, 14);
-  const ema14 = e14arr[e14arr.length - 1];
-  const lastClose = candles15m[candles15m.length - 1].close;
-  const priceDelta = lastClose - candles15m[candles15m.length - 15].close;
+  // Early reversal trigger at support/resistance zones
+  const isEarlyBounce = (lowerWick / cRange >= 0.30 || lastCandle.close > lastCandle.open) && rsi15 <= 60;
+  const isEarlyReject = (upperWick / cRange >= 0.30 || lastCandle.close < lastCandle.open) && rsi15 >= 40;
 
-  const isBullish = rsi15 > 55 && priceDelta > atr15 * 0.5;
-  const isBearish = rsi15 < 45 && priceDelta < -atr15 * 0.5;
-  const isExhausted = rsi15 > 75 || rsi15 < 25; // Potential reversal
+  // Anti-chasing: do not take long if already overbought; do not take short if already oversold
+  const isExhaustedLong = rsi15 > 72;
+  const isExhaustedShort = rsi15 < 28;
 
-  const stance: AnalystOutput['stance'] = isExhausted ? 'NEUTRAL' : isBullish ? 'LONG' : isBearish ? 'SHORT' : 'NEUTRAL';
-  const strength = isExhausted ? 0.3 : dispRatio > 1.5 ? 0.85 : 0.5;
+  let stance: AnalystOutput['stance'] = 'NEUTRAL';
+  let strength = 0.5;
+
+  if (isExhaustedLong || isExhaustedShort) {
+    stance = 'NEUTRAL';
+    strength = 0.2;
+  } else if (isEarlyBounce && rsi15 >= 35) {
+    stance = 'LONG';
+    strength = 0.8;
+  } else if (isEarlyReject && rsi15 <= 65) {
+    stance = 'SHORT';
+    strength = 0.8;
+  }
 
   return {
     id: 'AN2', name: 'Momentum/Volatility',
     stance, strength,
     evidence: [
       `RSI15M: ${rsi15} | RSI1H: ${rsi1h}`,
-      `ATR15M: ${atr15.toFixed(2)} | Displacement: ${dispRatio.toFixed(2)}x ATR`,
-      `Trend delta: ${priceDelta > 0 ? '+' : ''}${priceDelta.toFixed(2)}`,
-      isExhausted ? '⚠ Momentum exhaustion (RSI extreme)' : `Displacement: ${dispRatio > 1.2 ? 'STRONG' : 'NORMAL'}`
+      `ATR15M: ${atr15.toFixed(2)} | Rejection Wick: ${(lowerWick > upperWick ? lowerWick : upperWick).toFixed(2)}`,
+      isExhaustedLong ? '⚠ Overbought exhaustion — Chasing Long blocked' :
+      isExhaustedShort ? '⚠ Oversold exhaustion — Chasing Short blocked' :
+      isEarlyBounce ? 'Early Bullish reaction at zone' :
+      isEarlyReject ? 'Early Bearish rejection at zone' : 'Momentum neutral'
     ],
     dataStatus: 'REAL',
     abstain: false
@@ -780,17 +813,18 @@ export function evaluate10InstitutionalGates(
   });
 
   // G2: Institutional Dealing Range (Discount for Long <= 0.50, Premium for Short >= 0.50)
-  const estHigh = entryPrice + atrVal * 3;
-  const estLow = entryPrice - atrVal * 3;
-  const pVal = Math.max(0, Math.min(1, (currentPrice - estLow) / Math.max(0.1, estHigh - estLow)));
-  const isDealingRangePass = direction === 'LONG' ? pVal <= 0.50 : pVal >= 0.50;
+  const h4High = h4?.orderBlock?.type === 'BEARISH' ? h4.orderBlock.top : (daily?.orderBlock?.type === 'BEARISH' ? daily.orderBlock.top : entryPrice + atrVal * 2.5);
+  const h4Low = h4?.orderBlock?.type === 'BULLISH' ? h4.orderBlock.bottom : (daily?.orderBlock?.type === 'BULLISH' ? daily.orderBlock.bottom : entryPrice - atrVal * 2.5);
+  const span = Math.max(atrVal * 2, h4High - h4Low);
+  const pVal = Math.max(0, Math.min(1, (currentPrice - h4Low) / span));
+  const isDealingRangePass = direction === 'LONG' ? pVal <= 0.52 : pVal >= 0.48;
   gates.push({
     gate: 'G2',
     name: 'Dealing Range Equilibrium (Discount/Premium)',
     pass: isDealingRangePass,
     detail: isDealingRangePass
-      ? `Price @ $${currentPrice.toFixed(2)} is in ${direction === 'LONG' ? 'Discount (<=50%)' : 'Premium (>=50%)'} zone (p=${pVal.toFixed(2)}).`
-      : `Price @ $${currentPrice.toFixed(2)} is not in ${direction === 'LONG' ? 'Discount' : 'Premium'} (p=${pVal.toFixed(2)}). Mid-range no-trade rule.`
+      ? `Price @ $${currentPrice.toFixed(2)} is in ${direction === 'LONG' ? 'Discount (<=52%)' : 'Premium (>=48%)'} zone (p=${pVal.toFixed(2)}). Location-first entry confirmed.`
+      : `Price @ $${currentPrice.toFixed(2)} is outside ${direction === 'LONG' ? 'Discount' : 'Premium'} (p=${pVal.toFixed(2)}). Anti-chasing rule active.`
   });
 
   // G3: Liquidity Pool Sweep (BSL / SSL)
