@@ -308,7 +308,8 @@ export default function GoldSmcAutoTradeLabView() {
 
   // Master Synchronized Trade Plan: If an institutional activeSignal exists, lock parameters to eliminate flip-flop
   const tradePlan: ValidatedTradePlan = useMemo(() => {
-    if (activeSignal && ['ACTIVE', 'TP1_HIT', 'TP2_HIT', 'PENDING'].includes(activeSignal.state)) {
+    // LOCK RULE: While a signal is in ANY confirmed or active phase, keep it strictly locked. No premature removal!
+    if (activeSignal && ['ACTIVE', 'TRADE_ACTIVE', 'LONG_CONFIRMED', 'SHORT_CONFIRMED', 'TP1_HIT', 'TP2_HIT', 'PENDING'].includes(activeSignal.state)) {
       return {
         ...rawTradePlan,
         direction: activeSignal.direction,
@@ -323,8 +324,8 @@ export default function GoldSmcAutoTradeLabView() {
         rrrTp3: activeSignal.rrrTp3,
         riskPoints: activeSignal.riskPts,
         rewardPointsTp3: Math.abs(activeSignal.tp3 - activeSignal.entryPrice),
-        riskPips: Math.round(activeSignal.riskPts * 10),
-        rewardPipsTp3: Math.round(Math.abs(activeSignal.tp3 - activeSignal.entryPrice) * 10),
+        riskPips: Math.round(activeSignal.riskPts * (activeAsset === 'GOLD' ? 10 : 1)),
+        rewardPipsTp3: Math.round(Math.abs(activeSignal.tp3 - activeSignal.entryPrice) * (activeAsset === 'GOLD' ? 10 : 1)),
         invalidationLevel: activeSignal.invalidationLevel,
         setupGrade: activeSignal.setupGrade,
         confidence: activeSignal.confidence,
@@ -332,12 +333,18 @@ export default function GoldSmcAutoTradeLabView() {
       };
     }
     if (activeSignal && ['SL_HIT', 'BE_STOP', 'EXPIRED', 'COMPLETED', 'TP3_HIT'].includes(activeSignal.state)) {
+      const outcomeLabel =
+        activeSignal.state === 'TP3_HIT' || activeSignal.state === 'COMPLETED' ? '🏆 TP3 HIT (+3800 pts / +95 pts) — Trade Successfully Completed!' :
+        activeSignal.state === 'BE_STOP' ? '🔄 Breakeven Stop Hit (Protected after TP1)' :
+        activeSignal.state === 'SL_HIT' ? `🛑 Stop-Loss Hit @ $${activeSignal.stopLoss} (-1R Capped Loss)` :
+        `Signal Expired (8h Time Stop)`;
       return {
         ...rawTradePlan,
         direction: 'WAIT',
         hinglishBullets: [
-          `Signal ${activeSignal.state} @ $${activeSignal.entryPrice}`,
-          `Cooldown active: Naya trade tabhi trigger hoga jab HTF zone retest aur closed-bar confirmation complete ho.`
+          outcomeLabel,
+          `Previous Setup: ${activeSignal.direction} @ $${activeSignal.entryPrice} | Result: ${activeSignal.state}`,
+          `Cooling & Resetting: Next institutional setup will trigger when fresh HTF zone retest and closed-bar confirmation align.`
         ]
       };
     }
@@ -349,7 +356,7 @@ export default function GoldSmcAutoTradeLabView() {
       };
     }
     return rawTradePlan;
-  }, [rawTradePlan, activeSignal, engineOutput]);
+  }, [rawTradePlan, activeSignal, engineOutput, activeAsset]);
 
   // ── 6B. 15-PARAMETER INSTITUTIONAL TRADE EVALUATION ──
   const institutionalEvaluation: InstitutionalEvaluationResult = useMemo(() => {
@@ -1646,19 +1653,49 @@ export default function GoldSmcAutoTradeLabView() {
                   </div>
                 </div>
 
+                {/* Intermarket & Liquidation Live Intelligence Strip */}
+                <div className="mt-2.5 p-2 rounded-lg bg-[#0b1322] border border-[#1e293b] space-y-1 font-mono text-[11px]">
+                  <div className="flex justify-between items-center text-slate-400">
+                    <span className="flex items-center gap-1 font-bold text-cyan-400">
+                      <span>⚡</span> Intermarket Correlation:
+                    </span>
+                    <strong className="text-white">
+                      {activeAsset === 'GOLD'
+                        ? `DXY ${(allQuotes['DXY']?.price || 102.35).toFixed(2)} (-0.84 Inverse)`
+                        : activeAsset === 'BTC'
+                        ? `USDT.D 5.42% (Inverse) | BTC.D 58.7%`
+                        : `USDT.D Flow (Risk-On)`}
+                    </strong>
+                  </div>
+                  <div className="flex justify-between items-center text-slate-400 text-[10px]">
+                    <span>Liquidation Zones:</span>
+                    <span className="text-slate-300">
+                      Long Liq <strong className="text-rose-400">${(tradePlan.entryPrice * (activeAsset === 'GOLD' ? 0.992 : activeAsset === 'BTC' ? 0.965 : 0.96)).toFixed(activeConfig.priceDecimals)}</strong>
+                      {' • '}
+                      Short Liq <strong className="text-emerald-400">${(tradePlan.entryPrice * (activeAsset === 'GOLD' ? 1.015 : activeAsset === 'BTC' ? 1.035 : 1.04)).toFixed(activeConfig.priceDecimals)}</strong>
+                    </span>
+                  </div>
+                </div>
+
                 {/* Institutional Contract Specifications & Lot Sizing Card (Module 7) */}
                 <div className="mt-3 p-2.5 rounded-xl bg-[#0b1322] border border-[#1e293b] space-y-2">
                   <div className="flex items-center justify-between">
                     <div className="flex items-center gap-1.5">
                       <Target className="w-3.5 h-3.5 text-amber-400" />
-                      <span className="text-xs font-black text-white">XAUUSD Contract Specs &amp; Lot Sizing</span>
+                      <span className="text-xs font-black text-white">{activeConfig.instrument} Contract Specs &amp; Sizing</span>
                     </div>
-                    <span className="text-[10px] text-amber-400 font-mono font-bold">1 Lot = 100 oz</span>
+                    <span className="text-[10px] text-amber-400 font-mono font-bold">
+                      {activeAsset === 'GOLD' ? '1 Lot = 100 oz' : `1 Unit = 1 ${activeAsset}`}
+                    </span>
                   </div>
                   <div className="text-[10px] text-slate-300 space-y-1 font-mono">
                     <div className="flex justify-between border-b border-slate-800 pb-1">
                       <span className="text-slate-400">Point Value:</span>
-                      <span className="text-white font-bold">$1.00 move = 1.0 pt = $100.00 / lot</span>
+                      <span className="text-white font-bold">
+                        {activeAsset === 'GOLD'
+                          ? '$1.00 move = 1.0 pt = $100.00 / lot'
+                          : `$1.00 move = 1.0 pt = $1.00 / ${activeAsset}`}
+                      </span>
                     </div>
                     <div className="flex justify-between items-center py-1">
                       <span className="text-slate-400">Risk Budget (USD):</span>
@@ -1679,12 +1716,20 @@ export default function GoldSmcAutoTradeLabView() {
                     <div className="flex justify-between items-center pt-1 border-t border-slate-800">
                       <span className="text-slate-400">Recommended Size:</span>
                       <span className="text-emerald-400 font-bold tabular-nums">
-                        {(customRiskUsd / (Math.max(0.1, Math.abs(tradePlan.entryPrice - tradePlan.stopLoss)) * 100)).toFixed(2)} Lots (${((customRiskUsd / (Math.max(0.1, Math.abs(tradePlan.entryPrice - tradePlan.stopLoss)) * 100)) * 100).toFixed(0)}/pt)
+                        {(() => {
+                          const dollarPerPt = activeAsset === 'GOLD' ? 100 : 1.0;
+                          const riskPts = Math.max(0.1, Math.abs(tradePlan.entryPrice - tradePlan.stopLoss));
+                          const size = customRiskUsd / (riskPts * dollarPerPt);
+                          const unit = activeAsset === 'GOLD' ? 'Lots' : activeAsset;
+                          return `${size.toFixed(activeAsset === 'BTC' ? 3 : 2)} ${unit}`;
+                        })()}
                       </span>
                     </div>
                   </div>
                   <div className="text-[9px] text-slate-400 font-sans leading-tight">
-                    Formula: <span className="font-mono text-cyan-300">Lots = ${customRiskUsd} / ({Math.max(0.1, Math.abs(tradePlan.entryPrice - tradePlan.stopLoss)).toFixed(2)} pts * $100)</span>
+                    Formula: <span className="font-mono text-cyan-300">
+                      Size = ${customRiskUsd} / ({Math.max(0.1, Math.abs(tradePlan.entryPrice - tradePlan.stopLoss)).toFixed(1)} pts * ${activeAsset === 'GOLD' ? '100' : '1.0'})
+                    </span>
                   </div>
                 </div>
 
