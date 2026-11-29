@@ -15,6 +15,7 @@ import {
   DeeeprAssetSymbol,
   DeeeprTimeframe,
   formatAssetPrice,
+  LiveNewsDigestSummary,
   MultiTimeframeBundle,
   OhlcCandle,
 } from '../types';
@@ -466,6 +467,189 @@ export function runDeeepr2RegressionSuite(): { passed: number; failed: string[] 
     const flowLane = dec.lanes.find((l) => l.lane === 'FLOW');
     assert.equal(flowLane?.dataStatus, 'UNAVAILABLE');
     assert.equal(flowLane?.weightApplied, 0);
+  });
+
+  // Test 9: Full 6-Pillar Trade Logic Breakdown & Global World + News Context
+  check('9. Full 6-Pillar LogicBreakdown, Fundamentals & Global World Context', () => {
+    const base = buildScenarioBundle('BTCUSDT', 'UP');
+    const enrichedBundle: MultiTimeframeBundle = {
+      ...base,
+      macro: {
+        ...base.macro,
+        usdtDomChange24hPct: -1.15,
+        sp500Price: 5980,
+        sp500ChangePct: 0.92,
+        eurUsd: 1.095,
+        usdJpy: 158.2,
+        usdInr: 85.4,
+        fearGreedIndex: 32,
+        fearGreedLabel: 'Fear',
+        goldSilverRatio: 84.1,
+      },
+      fundamentals: {
+        symbol: 'BTCUSDT',
+        status: 'LIVE',
+        source: 'CoinPaprika + Mempool',
+        fetchedAtMs: Date.now(),
+        marketCapUsd: 1_250_000_000_000,
+        marketCapChange24hPct: 2.4,
+        volume24hUsd: 28_000_000_000,
+        volumeToMcapPct: 2.24,
+        circulatingSupply: 19_900_000,
+        maxSupply: 21_000_000,
+        supplyIssuedPct: 94.76,
+        athPrice: 126_000,
+        pctFromAth: -44.2,
+        change7dPct: 4.8,
+        change30dPct: 9.1,
+        betaValue: 1.0,
+        btcMempoolFeeSatVb: 5,
+        btcDifficultyRetargetPct: 1.8,
+        goldSilverRatio: 84.1,
+        realizedVol30dPct: 38.4,
+        high30d: 75_000,
+        low30d: 62_000,
+        pctFrom30dHigh: -6.2,
+        mcxParityInrNote: null,
+        fundamentalBias: 'BULLISH',
+        hinglishSummary: 'BTC strong spot demand aur ETF inflow support dikha raha hai.',
+      },
+    };
+    const mockNews: LiveNewsDigestSummary = {
+      status: 'LIVE',
+      source: 'CoinDesk + Cointelegraph RSS',
+      fetchedAtMs: Date.now(),
+      headlines: [
+        {
+          title: 'Institutional ETF inflows rise as BTC breaks resistance',
+          source: 'CoinDesk',
+          url: 'https://example.com/1',
+          publishedAtMs: Date.now() - 1800_000,
+          sentimentHint: 'BULLISH',
+        },
+        {
+          title: 'Treasury yields cool down ahead of Fed minutes',
+          source: 'Cointelegraph',
+          url: 'https://example.com/2',
+          publishedAtMs: Date.now() - 3600_000,
+          sentimentHint: 'BULLISH',
+        },
+      ],
+      error: null,
+    };
+    const smc = analyzeMultiTimeframeSmc(enrichedBundle);
+    const flow = analyzeOrderFlow(enrichedBundle, smc);
+    const dec = evaluateFourLaneDecision(enrichedBundle, smc, flow, null, mockNews);
+
+    assert.ok(dec.globalWorld && dec.globalWorld.sources.length >= 2, 'GlobalWorld context must populate sources');
+    assert.ok(dec.globalWorld.riskRegime !== 'UNAVAILABLE', 'GlobalWorld riskRegime should evaluate');
+    assert.ok(Boolean(dec.plan.logicBreakdown?.technicalSummaryHinglish), 'Technical pillar reason required');
+    assert.ok(Boolean(dec.plan.logicBreakdown?.fundamentalReason), 'Fundamental pillar reason required');
+    assert.ok(Boolean(dec.plan.logicBreakdown?.microReason), 'Micro pillar reason required');
+    assert.ok(Boolean(dec.plan.logicBreakdown?.macroReason), 'Macro pillar reason required');
+    assert.ok(Boolean(dec.plan.logicBreakdown?.newsReason), 'News pillar reason required');
+    assert.ok(Boolean(dec.plan.logicBreakdown?.globalWorldReason), 'Global World pillar reason required');
+    assert.equal(dec.armedState, dec.verdict, 'Active LONG verdict must synchronize armedState');
+  });
+
+  // Test 10: Dynamic Intermarket Correlation (No Static Level False Veto)
+  check('10. Dynamic Intermarket Correlation Without False Static Veto', () => {
+    const cryptoBase = buildScenarioBundle('BTCUSDT', 'UP');
+    const fallingUsdtDomBundle: MultiTimeframeBundle = {
+      ...cryptoBase,
+      macro: {
+        ...cryptoBase.macro,
+        usdtDominancePct: 8.45, // Previously false static veto (>= 7.8)
+        usdtDomChange24hPct: -1.25, // Actually dropping strongly -> bullish crypto!
+        cryptoGlobalMeta: makeMeta('CoinPaprika Global + Tether'),
+      },
+    };
+    const cSmc = analyzeMultiTimeframeSmc(fallingUsdtDomBundle);
+    const cFlow = analyzeOrderFlow(fallingUsdtDomBundle, cSmc);
+    const cDec = evaluateFourLaneDecision(fallingUsdtDomBundle, cSmc, cFlow, null);
+    assert.equal(cDec.intermarket.referenceTrend, 'FALLING', 'Falling USDT.D (-1.25%) must report FALLING trend');
+    assert.equal(cDec.intermarket.macroPermission, 'PERMIT_LONG', 'Falling USDT.D (-1.25%) must permit BTC LONG');
+
+    const goldBase = buildScenarioBundle('XAUUSD', 'UP');
+    const fallingDxyBundle: MultiTimeframeBundle = {
+      ...goldBase,
+      macro: {
+        ...goldBase.macro,
+        dxyPrice: 104.2, // Previously above static 103.5
+        dxyChangePct: -0.35, // Falling > 0.22% -> supports Gold LONG bias
+      },
+    };
+    const gSmc = analyzeMultiTimeframeSmc(fallingDxyBundle);
+    const gFlow = analyzeOrderFlow(fallingDxyBundle, gSmc);
+    const gDec = evaluateFourLaneDecision(fallingDxyBundle, gSmc, gFlow, null);
+    assert.equal(gDec.intermarket.referenceTrend, 'FALLING', 'Falling DXY (-0.35%) must report FALLING trend');
+    assert.equal(gDec.intermarket.macroPermission, 'PERMIT_LONG', 'Falling DXY (-0.35%) must permit Gold LONG bias');
+
+    const sharpDropDxyBundle: MultiTimeframeBundle = {
+      ...goldBase,
+      macro: { ...fallingDxyBundle.macro, dxyChangePct: -0.5 },
+    };
+    const gSharpDec = evaluateFourLaneDecision(sharpDropDxyBundle, gSmc, gFlow, null);
+    assert.equal(gSharpDec.intermarket.macroPermission, 'VETO_SHORT', 'Sharp DXY drop (-0.50%) must veto Gold shorts');
+  });
+
+  // Test 11: Zone Touch Without Closed Trigger Produces ARMED-LONG (Wait-For-Trigger Consistency)
+  check('11. Location-Valid Pending Trigger Transitions Cleanly to ARMED-LONG', () => {
+    const upBundle = buildScenarioBundle('BTCUSDT', 'UP');
+    const base15 = upBundle.candlesByTf['15M'].closedCandles.slice(0, -7);
+    let cursor = base15[base15.length - 1].close;
+    let cursorTime = base15[base15.length - 1].time;
+
+    // Craft textbook pullback resting right inside the 15M Bullish OB zone without a bullish confirmation close
+    const deltas = [-0.8, 2.2, 1.6, -1.7, -1.5, -1.05, -0.06];
+    const craftedTail: OhlcCandle[] = deltas.map((d, idx) => {
+      cursorTime += 900;
+      const open = Number(cursor.toFixed(4));
+      const close = Number((open + d).toFixed(4));
+      const wick = idx === 6 ? 0.04 : Math.abs(d) * 0.18 + 0.08;
+      const bar: OhlcCandle = {
+        time: cursorTime,
+        open,
+        high: Number((Math.max(open, close) + wick).toFixed(4)),
+        low: Number((Math.min(open, close) - wick).toFixed(4)),
+        close,
+        volume: idx === 1 ? 4200 : idx === 6 ? 550 : 1200,
+        closed: true,
+      };
+      cursor = close;
+      return bar;
+    });
+    const combined15 = [...base15, ...craftedTail];
+    const finalTouch = combined15[combined15.length - 1];
+    const nowSec = finalTouch.time + 900;
+    const armedBundle: MultiTimeframeBundle = {
+      ...upBundle,
+      quote: {
+        ...upBundle.quote,
+        price: finalTouch.close,
+      },
+      orderBook: {
+        ...upBundle.orderBook,
+        meta: { ...upBundle.orderBook.meta, status: 'UNAVAILABLE' },
+      },
+      aggTrades: {
+        ...upBundle.aggTrades,
+        meta: { ...upBundle.aggTrades.meta, status: 'UNAVAILABLE' },
+      },
+      candlesByTf: {
+        ...upBundle.candlesByTf,
+        '15M': buildTimeframeCandles('BTCUSDT', '15M', combined15, upBundle.candlesByTf['15M'].meta, nowSec * 1000),
+      },
+    };
+    const smc = analyzeMultiTimeframeSmc(armedBundle);
+    const flow = analyzeOrderFlow(armedBundle, smc);
+    const dec = evaluateFourLaneDecision(armedBundle, smc, flow, null);
+    assert.equal(dec.verdict, 'WAIT', 'Must wait for closed confirmation candle before active LONG');
+    assert.equal(
+      dec.armedState,
+      'ARMED-LONG',
+      `Expected ARMED-LONG at OB touch, got ${dec.armedState} (locValid=${dec.plan.locationValid}, missing=${dec.plan.missingConditions.join(' | ')})`
+    );
   });
 
   return { passed, failed: failures };

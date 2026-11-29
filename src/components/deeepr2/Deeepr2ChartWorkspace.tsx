@@ -447,10 +447,20 @@ export const Deeepr2ChartWorkspace: React.FC<Props> = ({
       addLine(p.tp2, '#10b981', `TP2 (${p.rrTp2 ?? '—'}R)`, LineStyle.Dashed, 1);
       addLine(p.tp3, '#059669', `TP3 (${p.rrTp3 ?? '—'}R)`, LineStyle.Dotted, 2);
     } else if (p.entryZone.optimal !== null) {
+      const watchLabel =
+        decision.armedState === 'ARMED-LONG'
+          ? 'ARMED LONG LEVEL (Confirm Candle)'
+          : decision.armedState === 'ARMED-SHORT'
+            ? 'ARMED SHORT LEVEL (Confirm Candle)'
+            : 'STANDBY WATCH LEVEL';
       addLine(
         p.entryZone.optimal,
-        '#f59e0b',
-        'WATCH ZONE (WAIT CONFIRM)',
+        decision.armedState === 'ARMED-LONG'
+          ? '#10b981'
+          : decision.armedState === 'ARMED-SHORT'
+            ? '#fb7185'
+            : '#f59e0b',
+        watchLabel,
         LineStyle.Dashed,
         1
       );

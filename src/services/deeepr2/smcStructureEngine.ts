@@ -493,11 +493,20 @@ export function analyzeSingleTimeframeSmc(
   // Volume Profile & VWAP
   const volumeProfile = computeVolumeProfileAndVwap(candles);
 
-  // Premium / Discount dealing range: anchored to the active impulse leg
-  const legHigh = Math.max(...candles.slice(-28).map((c) => c.high));
-  const legLow = Math.min(...candles.slice(-28).map((c) => c.low));
-  const recentHigh = trend === 'BEARISH' ? legHigh : Math.max(extHighs[extHighs.length - 1]?.price ?? legHigh, legHigh);
-  const recentLow = trend === 'BULLISH' ? legLow : Math.min(extLows[extLows.length - 1]?.price ?? legLow, legLow);
+  // Premium / Discount dealing range:
+  // In trending conditions, anchor to the active impulse leg (30 bars);
+  // in sideways/range conditions, span the wider 72-bar dealing box so small LTF swings don't look distorted.
+  const rangeWindow = trend === 'RANGE' ? candles.slice(-72) : candles.slice(-30);
+  const legHigh = Math.max(...rangeWindow.map((c) => c.high));
+  const legLow = Math.min(...rangeWindow.map((c) => c.low));
+  const recentHigh =
+    trend === 'BEARISH'
+      ? legHigh
+      : Math.max(extHighs[extHighs.length - 1]?.price ?? legHigh, legHigh);
+  const recentLow =
+    trend === 'BULLISH'
+      ? legLow
+      : Math.min(extLows[extLows.length - 1]?.price ?? legLow, legLow);
 
   let premiumDiscount: PremiumDiscountMap | null = null;
   if (recentHigh > recentLow) {
@@ -627,7 +636,11 @@ export function analyzeSingleTimeframeSmc(
     // Bullish OB: bearish candle followed by strong bullish displacement
     const bullDisp =
       Math.max(next1Body, next1Body + next2Body) / atr;
-    if (obBar.close < obBar.open && bullDisp >= 1.25 && next1.close > obBar.high) {
+    if (
+      obBar.close < obBar.open &&
+      bullDisp >= 1.1 &&
+      (next1.close > obBar.high || next2.close > obBar.high)
+    ) {
       const lower = obBar.low;
       const upper = obBar.high;
       const mit = evaluateZoneMitigation(lower, upper, 'BULLISH', i + 1);
@@ -679,7 +692,11 @@ export function analyzeSingleTimeframeSmc(
     // Bearish OB: bullish candle followed by strong bearish displacement
     const bearDisp =
       Math.max(-next1Body, -(next1Body + next2Body)) / atr;
-    if (obBar.close > obBar.open && bearDisp >= 1.25 && next1.close < obBar.low) {
+    if (
+      obBar.close > obBar.open &&
+      bearDisp >= 1.1 &&
+      (next1.close < obBar.low || next2.close < obBar.low)
+    ) {
       const lower = obBar.low;
       const upper = obBar.high;
       const mit = evaluateZoneMitigation(lower, upper, 'BEARISH', i + 1);
@@ -883,6 +900,88 @@ export function analyzeSingleTimeframeSmc(
           label: `${tf} Supply Rejection`,
         });
       }
+    }
+  }
+
+  // 4) Structural Swing Demand / Supply Zones (so valid range edges & pivot S/R reversals never go undetected)
+  const intHighs = intSwings.filter((s) => s.kind === 'HIGH');
+  const intLows = intSwings.filter((s) => s.kind === 'LOW');
+  const swingLowsToCheck = [...extLows.slice(-4), ...intLows.slice(-2)].filter(
+    (s, idx, arr) => arr.findIndex((x) => x.index === s.index) === idx
+  );
+  const swingHighsToCheck = [...extHighs.slice(-4), ...intHighs.slice(-2)].filter(
+    (s, idx, arr) => arr.findIndex((x) => x.index === s.index) === idx
+  );
+
+  for (const sLow of swingLowsToCheck) {
+    if (sLow.index >= candles.length - 1) continue;
+    const bar = candles[sLow.index];
+    const zLow = bar.low;
+    const zHigh = Math.min(bar.high, Math.min(bar.open, bar.close) + 0.2 * atr, zLow + 0.6 * atr);
+    const zMid = (zLow + zHigh) / 2;
+    const dup = rawZones.some(
+      (z) => z.bias === 'BULLISH' && Math.abs(z.midpoint - zMid) <= 0.45 * atr
+    );
+    if (dup || zHigh <= zLow) continue;
+    const mit = evaluateZoneMitigation(zLow, zHigh, 'BULLISH', sLow.index + 1);
+    if (mit.status !== 'INVALIDATED') {
+      rawZones.push({
+        id: `${tf}-DEM-SWING-${sLow.time}`,
+        kind: 'DEMAND',
+        bias: 'BULLISH',
+        tf,
+        lower: zLow,
+        upper: zHigh,
+        midpoint: zMid,
+        createdAt: sLow.time,
+        strength: Math.max(
+          38,
+          scoreZone('BULLISH', zLow, zHigh, sLow.scope === 'EXTERNAL' ? 1.2 : 0.9, mit.touches, sLow.time) - 4
+        ),
+        status: mit.status,
+        testCount: mit.touches,
+        mitigationPct: mit.mitigationPct,
+        historicalReactionPct: mit.bestBouncePct,
+        displacementAtr: Number(((zHigh - zLow) / atr).toFixed(2)),
+        contested: false,
+        label: `${tf} ${sLow.scope === 'EXTERNAL' ? 'Major' : 'Key'} Support Demand`,
+      });
+    }
+  }
+
+  for (const sHigh of swingHighsToCheck) {
+    if (sHigh.index >= candles.length - 1) continue;
+    const bar = candles[sHigh.index];
+    const zHigh = bar.high;
+    const zLow = Math.max(bar.low, Math.max(bar.open, bar.close) - 0.2 * atr, zHigh - 0.6 * atr);
+    const zMid = (zLow + zHigh) / 2;
+    const dup = rawZones.some(
+      (z) => z.bias === 'BEARISH' && Math.abs(z.midpoint - zMid) <= 0.45 * atr
+    );
+    if (dup || zHigh <= zLow) continue;
+    const mit = evaluateZoneMitigation(zLow, zHigh, 'BEARISH', sHigh.index + 1);
+    if (mit.status !== 'INVALIDATED') {
+      rawZones.push({
+        id: `${tf}-SUP-SWING-${sHigh.time}`,
+        kind: 'SUPPLY',
+        bias: 'BEARISH',
+        tf,
+        lower: zLow,
+        upper: zHigh,
+        midpoint: zMid,
+        createdAt: sHigh.time,
+        strength: Math.max(
+          38,
+          scoreZone('BEARISH', zLow, zHigh, sHigh.scope === 'EXTERNAL' ? 1.2 : 0.9, mit.touches, sHigh.time) - 4
+        ),
+        status: mit.status,
+        testCount: mit.touches,
+        mitigationPct: mit.mitigationPct,
+        historicalReactionPct: mit.bestBouncePct,
+        displacementAtr: Number(((zHigh - zLow) / atr).toFixed(2)),
+        contested: false,
+        label: `${tf} ${sHigh.scope === 'EXTERNAL' ? 'Major' : 'Key'} Resistance Supply`,
+      });
     }
   }
 
@@ -1456,15 +1555,26 @@ export function analyzeMultiTimeframeSmc(
         z.bias === bias &&
         z.status !== 'INVALIDATED' &&
         !z.contested &&
-        (bias === 'BULLISH' ? z.upper <= refPrice + 0.65 * refAtr : z.lower >= refPrice - 0.65 * refAtr)
+        (bias === 'BULLISH'
+          ? z.lower <= refPrice + 0.35 * refAtr && z.upper <= refPrice + 1.85 * refAtr
+          : z.upper >= refPrice - 0.35 * refAtr && z.lower >= refPrice - 1.85 * refAtr)
     );
-    const localSized = candidates.filter(
-      (z) => preferredTfs.includes(z.tf) && (z.upper - z.lower) <= 2.4 * refAtr
-    );
-    const pool = localSized.length > 0 ? localSized : candidates;
+    const nonOversized = candidates.filter((z) => (z.upper - z.lower) <= 3.1 * refAtr);
+    const pool = nonOversized.length > 0 ? nonOversized : candidates;
+    const calcDist = (z: InstitutionalZone): number => {
+      if (refPrice >= z.lower && refPrice <= z.upper) return 0;
+      return bias === 'BULLISH' ? Math.abs(refPrice - z.upper) : Math.abs(z.lower - refPrice);
+    };
     return pool.sort((a, b) => {
-      const distA = bias === 'BULLISH' ? Math.max(0, refPrice - a.upper) : Math.max(0, a.lower - refPrice);
-      const distB = bias === 'BULLISH' ? Math.max(0, refPrice - b.upper) : Math.max(0, b.lower - refPrice);
+      const distA = calcDist(a);
+      const distB = calcDist(b);
+      const bucketA = distA <= 0.45 * refAtr ? 0 : distA <= 1.2 * refAtr ? 1 : 2;
+      const bucketB = distB <= 0.45 * refAtr ? 0 : distB <= 1.2 * refAtr ? 1 : 2;
+      if (bucketA !== bucketB) return bucketA - bucketB;
+      const prefA = preferredTfs.includes(a.tf) ? 1 : 0;
+      const prefB = preferredTfs.includes(b.tf) ? 1 : 0;
+      if (bucketA === 0 && b.strength !== a.strength) return b.strength - a.strength;
+      if (prefA !== prefB && Math.abs(distA - distB) <= 0.65 * refAtr) return prefB - prefA;
       return distA - distB || b.strength - a.strength;
     });
   };

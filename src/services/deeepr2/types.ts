@@ -411,14 +411,86 @@ export interface RawDerivativesSnapshot {
 export interface MacroMarketSnapshot {
   dxyPrice: number | null;
   dxyChangePct: number | null;
+  dxy5dChangePct?: number | null;
+  dxyMa10?: number | null;
   dxyMeta: DataFeedMeta;
   us10yYield: number | null;
   us10yChangePct: number | null;
   us10yMeta: DataFeedMeta;
   btcDominancePct: number | null;
   usdtDominancePct: number | null;
+  usdtDomChange24hPct?: number | null;
   cryptoTotalMcapUsd: number | null;
+  cryptoMcapChange24hPct?: number | null;
   cryptoGlobalMeta: DataFeedMeta;
+  fearGreedIndex?: number | null;
+  fearGreedLabel?: string | null;
+  fearGreedPrev?: number | null;
+  eurUsd?: number | null;
+  eurUsdChangePct?: number | null;
+  usdJpy?: number | null;
+  usdJpyChangePct?: number | null;
+  usdInr?: number | null;
+  sp500Price?: number | null;
+  sp500ChangePct?: number | null;
+  goldSilverRatio?: number | null;
+  usTreasuryAvgRatePct?: number | null;
+}
+
+export interface MarketFundamentalsSnapshot {
+  symbol: DeeeprAssetSymbol;
+  status: FeedHealthStatus;
+  source: string;
+  fetchedAtMs: number | null;
+  marketCapUsd: number | null;
+  marketCapChange24hPct: number | null;
+  volume24hUsd: number | null;
+  volumeToMcapPct: number | null;
+  circulatingSupply: number | null;
+  maxSupply: number | null;
+  supplyIssuedPct: number | null;
+  athPrice: number | null;
+  pctFromAth: number | null;
+  change7dPct: number | null;
+  change30dPct: number | null;
+  betaValue: number | null;
+  btcMempoolFeeSatVb: number | null;
+  btcDifficultyRetargetPct: number | null;
+  goldSilverRatio: number | null;
+  realizedVol30dPct: number | null;
+  high30d: number | null;
+  low30d: number | null;
+  pctFrom30dHigh: number | null;
+  mcxParityInrNote: string | null;
+  fundamentalBias: 'BULLISH' | 'BEARISH' | 'NEUTRAL';
+  hinglishSummary: string;
+}
+
+export interface GlobalWorldContext {
+  riskRegime: 'RISK_ON' | 'RISK_OFF' | 'MIXED' | 'UNAVAILABLE';
+  dxyPrice: number | null;
+  dxyChangePct: number | null;
+  dxy5dChangePct: number | null;
+  dxyVsMa10Pct: number | null;
+  eurUsd: number | null;
+  eurUsdChangePct: number | null;
+  usdJpy: number | null;
+  usdJpyChangePct: number | null;
+  usdInr: number | null;
+  sp500Price: number | null;
+  sp500ChangePct: number | null;
+  us10yYield: number | null;
+  usTreasuryAvgRatePct: number | null;
+  fearGreedIndex: number | null;
+  fearGreedLabel: string | null;
+  globalCryptoMcapUsd: number | null;
+  globalCryptoMcapChange24hPct: number | null;
+  usdtDominancePct: number | null;
+  usdtDomChange24hPct: number | null;
+  btcDominancePct: number | null;
+  goldSilverRatio: number | null;
+  sources: string[];
+  hinglishSummary: string;
 }
 
 export interface MultiTimeframeBundle {
@@ -433,6 +505,7 @@ export interface MultiTimeframeBundle {
   };
   derivatives: RawDerivativesSnapshot;
   macro: MacroMarketSnapshot;
+  fundamentals?: MarketFundamentalsSnapshot | null;
   dataHealthOverall: FeedHealthStatus;
   missingData: string[];
   warnings: string[];
@@ -734,6 +807,30 @@ export interface TradeLogicBreakdown {
   orderFlowReason: string;
   whyOtherSideRejected: string;
   antiFlipLockStatus: string;
+  technicalSummaryHinglish?: string;
+  fundamentalReason?: string;
+  microReason?: string;
+  macroReason?: string;
+  newsReason?: string;
+  globalWorldReason?: string;
+}
+
+export type MasterDisplayState = 'WAIT' | 'ARMED-LONG' | 'ARMED-SHORT' | 'LONG' | 'SHORT';
+
+export interface LiveNewsHeadlineItem {
+  title: string;
+  source: string;
+  publishedAtMs: number;
+  url: string;
+  sentimentHint: 'BULLISH' | 'BEARISH' | 'NEUTRAL';
+}
+
+export interface LiveNewsDigestSummary {
+  status: FeedHealthStatus;
+  source: string;
+  fetchedAtMs: number | null;
+  headlines: LiveNewsHeadlineItem[];
+  error: string | null;
 }
 
 export interface TradePlan {
@@ -778,6 +875,7 @@ export interface MasterDecisionPacket {
   symbol: DeeeprAssetSymbol;
   timeframe: DeeeprTimeframe;
   verdict: VerdictDirection;
+  armedState?: MasterDisplayState;
   assetPrice: number | null;
   change24hPct: number | null;
   rsi14: number | null;
@@ -786,6 +884,9 @@ export interface MasterDecisionPacket {
   smcReport: SmcMultiTimeframeReport;
   orderFlow: OrderFlowReport;
   lanes: EvidenceLaneReport[];
+  fundamentals?: MarketFundamentalsSnapshot | null;
+  globalWorld?: GlobalWorldContext | null;
+  newsDigest?: LiveNewsDigestSummary | null;
   setupQualityScore: number; // 0-100
   longQualityScore: number;
   shortQualityScore: number;

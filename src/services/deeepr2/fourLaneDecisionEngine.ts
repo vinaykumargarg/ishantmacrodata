@@ -1,106 +1,151 @@
-import { roundToAssetTick } from './types';
+import { getTimeframeSeconds } from './marketDataService';
 import {
   DEEEPR_ASSET_SPECS,
   DeeeprAssetSymbol,
   EntryMethodType,
   EvidenceLaneReport,
-  FeedHealthStatus,
+  GlobalWorldContext,
   IntermarketRelationshipAnalysis,
+  LiveNewsDigestSummary,
   MarketRegimeReport,
   MarketRegimeType,
   MasterDecisionPacket,
+  MasterDisplayState,
   MultiTimeframeBundle,
   OhlcCandle,
   OrderFlowReport,
+  roundToAssetTick,
   SmcMultiTimeframeReport,
+  TradeLogicBreakdown,
   TradePlan,
   VerdictDirection,
 } from './types';
 
-export interface LiveNewsDigest {
-  status: FeedHealthStatus;
-  source: string;
-  fetchedAtMs: number | null;
-  headlines: Array<{
-    title: string;
-    source: string;
-    publishedAtMs: number;
-    url: string;
-    sentimentHint: 'BULLISH' | 'BEARISH' | 'NEUTRAL';
-  }>;
-  error: string | null;
-}
+export type LiveNewsDigest = LiveNewsDigestSummary;
 
 const NEWS_CACHE = new Map<string, { data: LiveNewsDigest; ts: number }>();
+
+async function fetchRss2Json(
+  rssUrl: string,
+  fallbackSource: string
+): Promise<Array<{ title: string; source: string; publishedAtMs: number; url: string }>> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 3200);
+  try {
+    const endpoint = `https://api.rss2json.com/v1/api.json?rss_url=${encodeURIComponent(rssUrl)}`;
+    const res = await fetch(endpoint, { signal: controller.signal });
+    clearTimeout(timer);
+    if (!res.ok) return [];
+    const json = (await res.json()) as {
+      status?: string;
+      feed?: { title?: string };
+      items?: Array<{
+        title?: string;
+        pubDate?: string;
+        link?: string;
+        author?: string;
+      }>;
+    };
+    if (json.status !== 'ok' || !Array.isArray(json.items)) return [];
+    const feedTitle = (json.feed?.title || fallbackSource).replace(/&amp;/g, '&').trim();
+    return json.items
+      .filter((x) => typeof x.title === 'string' && x.title.trim().length > 8)
+      .slice(0, 10)
+      .map((x) => ({
+        title: (x.title ?? '').replace(/&amp;/g, '&').replace(/&#039;/g, "'").trim(),
+        source: feedTitle,
+        publishedAtMs: x.pubDate ? Date.parse(x.pubDate) || Date.now() : Date.now(),
+        url: x.link ?? '',
+      }));
+  } catch {
+    clearTimeout(timer);
+    return [];
+  }
+}
 
 export async function fetchLiveNewsDigest(
   symbol: DeeeprAssetSymbol,
   forceRefresh: boolean = false
 ): Promise<LiveNewsDigest> {
   const spec = DEEEPR_ASSET_SPECS[symbol];
-  const cacheKey = spec.category === 'CRYPTO' ? `CRYPTO:${spec.shortLabel}` : symbol;
+  const cacheKey = `${spec.category}:${spec.shortLabel}`;
   const cached = NEWS_CACHE.get(cacheKey);
   if (!forceRefresh && cached && Date.now() - cached.ts < 120_000) {
     return cached.data;
   }
 
-  // Only attempt live crypto news endpoint for crypto assets (free public CORS-safe feed);
-  // never synthesize or fake headlines for commodities when no live API is configured.
-  if (spec.category !== 'CRYPTO') {
-    const unavailable: LiveNewsDigest = {
-      status: 'UNAVAILABLE',
-      source: 'No live commodity/macro headline API configured',
-      fetchedAtMs: null,
-      headlines: [],
-      error: 'Macro news API unavailable — scheduled UTC release window guard active',
-    };
-    NEWS_CACHE.set(cacheKey, { data: unavailable, ts: Date.now() });
-    return unavailable;
-  }
-
   try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 3500);
-    const cat = spec.shortLabel;
-    const url = `https://min-api.cryptocompare.com/data/v2/news/?lang=EN&categories=${encodeURIComponent(
-      cat
-    )}`;
-    const res = await fetch(url, { signal: controller.signal });
-    clearTimeout(timer);
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const json = (await res.json()) as {
-      Data?: Array<{
-        title?: string;
-        source?: string;
-        published_on?: number;
-        url?: string;
-      }>;
-    };
-    const items = (json.Data ?? []).slice(0, 6);
-    if (items.length === 0) {
-      throw new Error('No recent matching articles returned');
+    const rawItems =
+      spec.category === 'CRYPTO'
+        ? (
+            await Promise.all([
+              fetchRss2Json('https://www.coindesk.com/arc/outboundfeeds/rss/', 'CoinDesk'),
+              fetchRss2Json('https://cointelegraph.com/rss', 'Cointelegraph'),
+            ])
+          ).flat()
+        : (
+            await Promise.all([
+              fetchRss2Json('https://www.fxstreet.com/rss/news', 'FXStreet Macro'),
+              fetchRss2Json('https://feeds.marketwatch.com/marketwatch/marketpulse/', 'MarketWatch Pulse'),
+              fetchRss2Json('https://www.investing.com/rss/news_285.rss', 'Investing.com Wire'),
+            ])
+          ).flat();
+
+    if (rawItems.length === 0) {
+      throw new Error('Live RSS market news wires returned zero items');
     }
 
-    const bullWords = /\b(etf inflow|rally|surge|approval|accumulate|adoption|breakout|rate cut|bullish|institutional buy)\b/i;
-    const bearWords = /\b(hack|exploit|ban|sec lawsuit|selloff|crash|liquidation|outflow|default|hawkish|bearish|dump)\b/i;
+    const relevanceKeywords =
+      spec.category === 'CRYPTO'
+        ? new RegExp(
+            `\\b(${spec.shortLabel}|bitcoin|btc|ethereum|eth|solana|crypto|etf|sec|fed|fomc|cpi|liquidity|stablecoin|tether|binance|coinbase)\\b`,
+            'i'
+          )
+        : /\b(gold|xau|silver|xag|oil|wti|crude|opec|fed|fomc|powell|cpi|pce|inflation|nfp|payroll|yield|treasury|dollar|dxy|tariff|geopolit|bullion|commodity|rate cut|rate hike|central bank)\b/i;
 
-    const headlines = items.map((a) => {
-      const title = a.title ?? '';
+    const sortedItems = [...rawItems].sort((a, b) => {
+      const aRel = relevanceKeywords.test(a.title) ? 1 : 0;
+      const bRel = relevanceKeywords.test(b.title) ? 1 : 0;
+      if (aRel !== bRel) return bRel - aRel;
+      return b.publishedAtMs - a.publishedAtMs;
+    });
+
+    const bullWords =
+      spec.category === 'CRYPTO'
+        ? /\b(etf inflow|rally|surge|soar|approval|accumulate|adoption|breakout|rate cut|dovish|bullish|rebound|institutional buy|record high)\b/i
+        : /\b(safe-haven|safe haven|rate cut|dovish|gold gains|gold rises|bullion jumps|dollar weakens|dxy falls|supply cut|opec cut|geopolitical tension|inflation cools|breakout|rally|surge)\b/i;
+    const bearWords =
+      spec.category === 'CRYPTO'
+        ? /\b(hack|exploit|ban|sec lawsuit|selloff|crash|liquidation|outflow|default|hawkish|bearish|dump|plunge|tumbles|rate hike)\b/i
+        : /\b(rate hike|hawkish|dollar surges|dxy rallies|yields jump|selloff|slumps|tumbles|gold drops|gold falls|oil slides|glut|oversupply|ceasefire|bearish)\b/i;
+
+    const deduped: typeof sortedItems = [];
+    for (const item of sortedItems) {
+      if (!deduped.some((d) => d.title.toLowerCase() === item.title.toLowerCase())) {
+        deduped.push(item);
+      }
+      if (deduped.length >= 6) break;
+    }
+
+    const headlines = deduped.map((a) => {
       let sentimentHint: 'BULLISH' | 'BEARISH' | 'NEUTRAL' = 'NEUTRAL';
-      if (bullWords.test(title) && !bearWords.test(title)) sentimentHint = 'BULLISH';
-      else if (bearWords.test(title) && !bullWords.test(title)) sentimentHint = 'BEARISH';
+      if (bullWords.test(a.title) && !bearWords.test(a.title)) sentimentHint = 'BULLISH';
+      else if (bearWords.test(a.title) && !bullWords.test(a.title)) sentimentHint = 'BEARISH';
       return {
-        title,
-        source: a.source ?? 'CryptoCompare Wire',
-        publishedAtMs: (a.published_on ?? Math.floor(Date.now() / 1000)) * 1000,
-        url: a.url ?? '',
+        title: a.title,
+        source: a.source,
+        publishedAtMs: a.publishedAtMs,
+        url: a.url,
         sentimentHint,
       };
     });
 
     const digest: LiveNewsDigest = {
       status: 'LIVE',
-      source: 'CryptoCompare Public News API',
+      source:
+        spec.category === 'CRYPTO'
+          ? 'CoinDesk & Cointelegraph Live RSS Wire'
+          : 'FXStreet, MarketWatch & Investing.com Live RSS Wire',
       fetchedAtMs: Date.now(),
       headlines,
       error: null,
@@ -110,10 +155,13 @@ export async function fetchLiveNewsDigest(
   } catch (err) {
     const unavailable: LiveNewsDigest = {
       status: 'UNAVAILABLE',
-      source: 'CryptoCompare Public News API',
+      source:
+        spec.category === 'CRYPTO'
+          ? 'CoinDesk / Cointelegraph RSS Wire'
+          : 'FXStreet / MarketWatch RSS Wire',
       fetchedAtMs: null,
       headlines: [],
-      error: err instanceof Error ? err.message : 'News fetch failed',
+      error: err instanceof Error ? err.message : 'Live news RSS fetch failed',
     };
     return unavailable;
   }
@@ -142,36 +190,43 @@ export function getScheduledUtcMacroWindowStatus(nowMs: number = Date.now()): {
 
 export function analyzeIntermarketRelationship(
   bundle: MultiTimeframeBundle,
-  smc: SmcMultiTimeframeReport
+  _smc: SmcMultiTimeframeReport
 ): IntermarketRelationshipAnalysis {
   const spec = DEEEPR_ASSET_SPECS[bundle.symbol];
   const macro = bundle.macro;
 
   if (spec.category === 'CRYPTO') {
     const usdtDom = macro.usdtDominancePct;
+    const usdtChg = macro.usdtDomChange24hPct ?? null;
     const btcDom = macro.btcDominancePct;
+    const fromDirectPaprika = !macro.cryptoGlobalMeta.source.includes('CoinGecko Fallback');
     let trend: IntermarketRelationshipAnalysis['referenceTrend'] = 'NEUTRAL';
     let macroPermission: IntermarketRelationshipAnalysis['macroPermission'] = 'NEUTRAL';
     const correlationState: IntermarketRelationshipAnalysis['correlationState'] = 'INVERSE_CONFIRMED';
     let detailedExplanation = '';
     let hinglishSummary = '';
 
-    if (usdtDom !== null) {
-      if (usdtDom >= 7.8 || smc.bias4H === 'BEARISH' || smc.dailyContext.includes('BEARISH')) {
+    if (typeof usdtDom === 'number' && Number.isFinite(usdtDom)) {
+      if (fromDirectPaprika && typeof usdtChg === 'number' && Number.isFinite(usdtChg) && usdtChg <= -0.45) {
+        trend = 'FALLING';
+        macroPermission = usdtChg <= -1.6 ? 'VETO_SHORT' : 'PERMIT_LONG';
+        detailedExplanation = `USDT Dominance is at ${usdtDom.toFixed(2)}% (${usdtChg.toFixed(2)}% 24h change; BTC.D: ${typeof btcDom === 'number' ? `${btcDom.toFixed(2)}%` : '—'}). Capital is rotating OUT of Tether into crypto spot/perp risk assets.`;
+        hinglishSummary = `USDT.D 24h me ${usdtChg.toFixed(2)}% gir raha hai (${usdtDom.toFixed(2)}%). Stablecoins se paisa nikal kar Crypto buying me deploy ho raha hai — Longs ko intermarket support hai.`;
+      } else if (fromDirectPaprika && typeof usdtChg === 'number' && Number.isFinite(usdtChg) && usdtChg >= 1.65) {
         trend = 'RISING';
         macroPermission = 'VETO_LONG';
-        detailedExplanation = `USDT Dominance is elevated at ${usdtDom.toFixed(2)}% (BTC.D: ${btcDom !== null ? `${btcDom.toFixed(2)}%` : '—'}). Market capital is rotating into stablecoins (cash safety). Institutional crypto selling pressure is active — Long entries are vetoed.`;
-        hinglishSummary = `USDT.D ${usdtDom.toFixed(2)}% par upar hai. Market se paisa nikal kar USDT cash me ja raha hai, crypto gir raha hai. Is situation me Long trade lena mana hai (VETO). Short pullbacks dekhein ya WAIT karein.`;
-      } else if (usdtDom < 6.8 && smc.bias4H === 'BULLISH') {
-        trend = 'FALLING';
-        macroPermission = 'PERMIT_LONG';
-        detailedExplanation = `USDT Dominance is declining at ${usdtDom.toFixed(2)}%. Capital is deploying from stablecoins into crypto spot markets, supporting upside expansion.`;
-        hinglishSummary = `USDT.D gir raha hai (${usdtDom.toFixed(2)}%), stablecoins se paisa crypto buying me aa raha hai — Long positions ko macro support praapt hai.`;
+        detailedExplanation = `USDT Dominance surged +${usdtChg.toFixed(2)}% to ${usdtDom.toFixed(2)}% (BTC.D: ${typeof btcDom === 'number' ? `${btcDom.toFixed(2)}%` : '—'}). Active risk-off flight into stablecoins vetoes fresh crypto Longs.`;
+        hinglishSummary = `USDT.D tezi se +${usdtChg.toFixed(2)}% upar gaya hai (${usdtDom.toFixed(2)}%). Market se paisa USDT cash safety me ja raha hai — Longs par VETO hai, Short setups ya WAIT behtar hai.`;
+      } else if (typeof usdtChg === 'number' && Number.isFinite(usdtChg) && usdtChg >= 0.45) {
+        trend = 'RISING';
+        macroPermission = 'PERMIT_SHORT';
+        detailedExplanation = `USDT Dominance is edging up +${usdtChg.toFixed(2)}% at ${usdtDom.toFixed(2)}%. Defensive stablecoin retention leans cautious (evidence only).`;
+        hinglishSummary = `USDT.D +${usdtChg.toFixed(2)}% upar hai (${usdtDom.toFixed(2)}%). Stablecoin holding badhne se crypto upside thoda heavy ho sakta hai — confirmed candle triggers par hi trade karein.`;
       } else {
         trend = 'NEUTRAL';
         macroPermission = 'NEUTRAL';
-        detailedExplanation = `USDT Dominance is stable at ${usdtDom.toFixed(2)}%. Intermarket liquidity is balanced.`;
-        hinglishSummary = `USDT.D ${usdtDom.toFixed(2)}% par neutral hai. Stablecoin flows me koi bada shock nahi hai.`;
+        detailedExplanation = `USDT Dominance is balanced at ${usdtDom.toFixed(2)}%${typeof usdtChg === 'number' ? ` (${usdtChg >= 0 ? '+' : ''}${usdtChg.toFixed(2)}% 24h)` : ''}. Intermarket flows sit inside the neutral band — follow chart structure & triggers.`;
+        hinglishSummary = `USDT.D ${usdtDom.toFixed(2)}%${typeof usdtChg === 'number' ? ` (${usdtChg >= 0 ? '+' : ''}${usdtChg.toFixed(2)}% 24h)` : ''} par neutral flow me hai. Koi macro veto nahi — seedha SMC zone aur candle close trigger follow karein.`;
       }
     } else {
       detailedExplanation = 'Tether dominance (USDT.D) live feed currently establishing connection.';
@@ -182,7 +237,7 @@ export function analyzeIntermarketRelationship(
       assetCategory: 'CRYPTO',
       referenceIndexName: 'USDT.D (Tether Dominance)',
       referencePrice: usdtDom,
-      referenceChange24hPct: null,
+      referenceChange24hPct: usdtChg,
       referenceTrend: trend,
       correlationState,
       macroPermission,
@@ -191,31 +246,41 @@ export function analyzeIntermarketRelationship(
     };
   }
 
-  // Metals / Gold: Gold vs DXY and Real Yields
+  // Metals / Oil: Gold/Silver/Oil vs ICE DXY trend + 10D MA + Real Yields (never static price cutoff!)
   const dxy = macro.dxyPrice;
   const dxyChg = macro.dxyChangePct;
-  const yield10y = macro.us10yYield;
+  const dxyMa10 = macro.dxyMa10 ?? null;
+  const dxyVsMaPct =
+    typeof dxy === 'number' && typeof dxyMa10 === 'number' && dxyMa10 > 0
+      ? Number((((dxy - dxyMa10) / dxyMa10) * 100).toFixed(2))
+      : null;
+  const yield10y = macro.us10yYield ?? macro.usTreasuryAvgRatePct ?? null;
   let trend: IntermarketRelationshipAnalysis['referenceTrend'] = 'NEUTRAL';
   let macroPermission: IntermarketRelationshipAnalysis['macroPermission'] = 'NEUTRAL';
   let detailedExplanation = '';
   let hinglishSummary = '';
 
-  if (dxy !== null) {
-    if (dxy >= 103.5 || (dxyChg !== null && dxyChg > 0.15) || smc.bias4H === 'BEARISH') {
+  if (typeof dxy === 'number' && Number.isFinite(dxy)) {
+    if (typeof dxyChg === 'number' && Number.isFinite(dxyChg) && (dxyChg >= 0.4 || (dxyChg >= 0.25 && (dxyVsMaPct ?? 0) >= 0.3))) {
       trend = 'RISING';
       macroPermission = 'VETO_LONG';
-      detailedExplanation = `US Dollar Index (DXY) is firm at ${dxy.toFixed(2)} (US10Y Yield: ${yield10y !== null ? `${yield10y.toFixed(2)}%` : '—'}). Strong greenback and firm yields suppress bullion valuation, vetoing Gold longs.`;
-      hinglishSummary = `DXY Dollar Index ${dxy.toFixed(2)} par mazboot hai. Dollar me tezi ki wajah se Gold par bikwali ka pressure hai — Gold Long trades par VETO laga hai.`;
-    } else if (dxy < 102.5 || (dxyChg !== null && dxyChg < -0.15)) {
+      detailedExplanation = `US Dollar Index (DXY) rallied +${dxyChg.toFixed(2)}% to ${dxy.toFixed(2)} (vs 10D MA ${dxyMa10 ?? '—'}, US Rate: ${typeof yield10y === 'number' ? `${yield10y.toFixed(2)}%` : '—'}). Strong greenback impulse creates headwinds against bullion longs.`;
+      hinglishSummary = `DXY Dollar Index +${dxyChg.toFixed(2)}% upar (${dxy.toFixed(2)}) break kar raha hai — Dollar me strong tezi ki wajah se Gold/Commodity Longs par VETO hai.`;
+    } else if (typeof dxyChg === 'number' && Number.isFinite(dxyChg) && dxyChg >= 0.18) {
+      trend = 'RISING';
+      macroPermission = 'PERMIT_SHORT';
+      detailedExplanation = `DXY is mildly firm at ${dxy.toFixed(2)} (+${dxyChg.toFixed(2)}%). Slight tailwind for dollar-denominated pullbacks.`;
+      hinglishSummary = `DXY ${dxy.toFixed(2)} (+${dxyChg.toFixed(2)}%) halka strong hai — Resistance/Supply shorts ko support milta hai.`;
+    } else if (typeof dxyChg === 'number' && Number.isFinite(dxyChg) && (dxyChg <= -0.22 || (dxyChg <= -0.12 && (dxyVsMaPct ?? 0) <= -0.25))) {
       trend = 'FALLING';
-      macroPermission = 'PERMIT_LONG';
-      detailedExplanation = `US Dollar Index (DXY) is softening at ${dxy.toFixed(2)}. Dollar weakness provides strong monetary tailwinds for Gold and Silver upside.`;
-      hinglishSummary = `Dollar Index (DXY) ${dxy.toFixed(2)} par kamzor ho raha hai. Dollar girne se Gold me institutional demand badh rahi hai.`;
+      macroPermission = dxyChg <= -0.45 ? 'VETO_SHORT' : 'PERMIT_LONG';
+      detailedExplanation = `US Dollar Index (DXY) is weakening at ${dxy.toFixed(2)} (${dxyChg.toFixed(2)}% 1D, vs 10D MA ${dxyMa10 ?? '—'}). Softer USD boosts Gold/Silver & commodity upside.`;
+      hinglishSummary = `Dollar Index (DXY) ${dxy.toFixed(2)} (${dxyChg.toFixed(2)}%) kamzor ho raha hai. Dollar girne se Gold/Commodities buying ko mazboot support milta hai.`;
     } else {
       trend = 'NEUTRAL';
       macroPermission = 'NEUTRAL';
-      detailedExplanation = `DXY is consolidating at ${dxy.toFixed(2)} within the neutral noise band.`;
-      hinglishSummary = `DXY Dollar Index ${dxy.toFixed(2)} range-bound hai.`;
+      detailedExplanation = `DXY is trading flat at ${dxy.toFixed(2)} (${typeof dxyChg === 'number' ? `${dxyChg >= 0 ? '+' : ''}${dxyChg.toFixed(2)}%` : '0.00%'}, 10D MA ${dxyMa10 ?? '—'}) inside its neutral noise band. Pure technical location drives setup.`;
+      hinglishSummary = `DXY Dollar Index ${dxy.toFixed(2)} par neutral noise band me shant hai. Dollar ki taraf se koi blockade nahi hai — SMC location & trigger valid hai.`;
     }
   } else {
     detailedExplanation = 'ICE US Dollar Index (DXY) feed establishing connection.';
@@ -223,7 +288,7 @@ export function analyzeIntermarketRelationship(
   }
 
   return {
-    assetCategory: 'METALS',
+    assetCategory: bundle.symbol === 'USOIL' ? 'ENERGY' : 'METAL',
     referenceIndexName: 'DXY (US Dollar Index) & Yields',
     referencePrice: dxy,
     referenceChange24hPct: dxyChg,
@@ -232,6 +297,99 @@ export function analyzeIntermarketRelationship(
     macroPermission,
     detailedExplanation,
     hinglishSummary,
+  };
+}
+
+export function buildGlobalWorldContext(
+  bundle: MultiTimeframeBundle,
+  intermarket: IntermarketRelationshipAnalysis
+): GlobalWorldContext {
+  const m = bundle.macro;
+  const isNum = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
+  const spec = DEEEPR_ASSET_SPECS[bundle.symbol];
+  const dxyVsMa10Pct =
+    isNum(m.dxyPrice) && isNum(m.dxyMa10) && m.dxyMa10 > 0
+      ? Number((((m.dxyPrice - m.dxyMa10) / m.dxyMa10) * 100).toFixed(2))
+      : null;
+
+  let riskScore = 0;
+  if ((m.sp500ChangePct ?? 0) >= 0.25) riskScore += 1;
+  else if ((m.sp500ChangePct ?? 0) <= -0.35) riskScore -= 1;
+
+  if ((m.dxyChangePct ?? 0) <= -0.2) riskScore += 1;
+  else if ((m.dxyChangePct ?? 0) >= 0.25) riskScore -= 1;
+
+  if ((m.usdJpyChangePct ?? 0) >= 0.25) riskScore += 1; // JPY weakening = risk-on carry
+  else if ((m.usdJpyChangePct ?? 0) <= -0.3) riskScore -= 1; // JPY safety bid = risk-off
+
+  if ((m.cryptoMcapChange24hPct ?? 0) >= 0.6) riskScore += 1;
+  else if ((m.cryptoMcapChange24hPct ?? 0) <= -1.2) riskScore -= 1;
+
+  const hasAnyGlobal =
+    isNum(m.dxyPrice) || isNum(m.cryptoTotalMcapUsd) || isNum(m.sp500Price) || isNum(m.fearGreedIndex);
+
+  const riskRegime: GlobalWorldContext['riskRegime'] = !hasAnyGlobal
+    ? 'UNAVAILABLE'
+    : riskScore >= 2
+      ? 'RISK_ON'
+      : riskScore <= -2
+        ? 'RISK_OFF'
+        : 'MIXED';
+
+  const sources: string[] = [];
+  if (m.dxyMeta.status !== 'UNAVAILABLE') sources.push(m.dxyMeta.source);
+  if (m.cryptoGlobalMeta.status !== 'UNAVAILABLE') sources.push(m.cryptoGlobalMeta.source);
+  if (isNum(m.usTreasuryAvgRatePct) || isNum(m.us10yYield)) sources.push('US Treasury / Yields');
+  if (isNum(m.fearGreedIndex)) sources.push('Alternative.me F&G');
+
+  const dxyStr = isNum(m.dxyPrice) ? `DXY ${m.dxyPrice.toFixed(2)} (${(m.dxyChangePct ?? 0) >= 0 ? '+' : ''}${m.dxyChangePct ?? 0}%)` : 'DXY —';
+  const fxStr = isNum(m.usdJpy) && isNum(m.eurUsd) ? `EUR/USD ${m.eurUsd}, USD/JPY ${m.usdJpy}, USD/INR ${m.usdInr ?? '—'}` : '';
+  const eqStr = isNum(m.sp500Price) ? ` • S&P500 ${m.sp500Price.toFixed(0)} (${(m.sp500ChangePct ?? 0) >= 0 ? '+' : ''}${m.sp500ChangePct ?? 0}%)` : '';
+  const cryptoGlobalStr = isNum(m.cryptoTotalMcapUsd)
+    ? ` • Global Crypto Cap $${(m.cryptoTotalMcapUsd / 1e12).toFixed(2)}T (${(m.cryptoMcapChange24hPct ?? 0) >= 0 ? '+' : ''}${m.cryptoMcapChange24hPct ?? 0}%)`
+    : '';
+  const fngStr =
+    isNum(m.fearGreedIndex) && spec.category === 'CRYPTO'
+      ? ` • Crypto F&G: ${m.fearGreedIndex}/100 (${m.fearGreedLabel ?? ''})`
+      : '';
+
+  const regimeTextHinglish =
+    riskRegime === 'RISK_ON'
+      ? 'Global RISK-ON mahaul: Dollar shant/kamzor aur risk appetite positive hai.'
+      : riskRegime === 'RISK_OFF'
+        ? 'Global RISK-OFF mahaul: Dollar / Safe-Haven safety demand badh rahi hai — risky entries par savdhani rakhein.'
+        : 'Global Mixed/Rotation mahaul: World FX & risk assets range-rotation me hain.';
+
+  const assetImpact =
+    spec.category === 'CRYPTO'
+      ? ` (${intermarket.referenceIndexName}: ${intermarket.referenceTrend})`
+      : ` (Gold/Silver Ratio: ${m.goldSilverRatio ?? '—'}x)`;
+
+  return {
+    riskRegime,
+    dxyPrice: m.dxyPrice,
+    dxyChangePct: m.dxyChangePct,
+    dxy5dChangePct: m.dxy5dChangePct ?? null,
+    dxyVsMa10Pct,
+    eurUsd: m.eurUsd ?? null,
+    eurUsdChangePct: m.eurUsdChangePct ?? null,
+    usdJpy: m.usdJpy ?? null,
+    usdJpyChangePct: m.usdJpyChangePct ?? null,
+    usdInr: m.usdInr ?? null,
+    sp500Price: m.sp500Price ?? null,
+    sp500ChangePct: m.sp500ChangePct ?? null,
+    us10yYield: m.us10yYield,
+    usTreasuryAvgRatePct: m.usTreasuryAvgRatePct ?? null,
+    fearGreedIndex: m.fearGreedIndex ?? null,
+    fearGreedLabel: m.fearGreedLabel ?? null,
+    globalCryptoMcapUsd: m.cryptoTotalMcapUsd,
+    globalCryptoMcapChange24hPct: m.cryptoMcapChange24hPct ?? null,
+    usdtDominancePct: m.usdtDominancePct,
+    usdtDomChange24hPct: m.usdtDomChange24hPct ?? null,
+    btcDominancePct: m.btcDominancePct,
+    goldSilverRatio: m.goldSilverRatio ?? null,
+    sources,
+    hinglishSummary: `${regimeTextHinglish}${assetImpact} | ${dxyStr}${fxStr ? ` • ${fxStr}` : ''}${eqStr}${cryptoGlobalStr}${fngStr}`,
   };
 }
 
@@ -505,7 +663,7 @@ function buildEvidenceLanes(
     vetoReason: null,
   };
 
-  // 3. MACRO LANE (DXY, US10Y, CoinGecko BTC.D & USDT.D — zero fabricated numbers!)
+  // 3. MACRO LANE (DXY, US10Y, Treasury, CoinPaprika BTC.D & USDT.D 24h flow — zero fabricated numbers!)
   const macro = bundle.macro;
   const spec = DEEEPR_ASSET_SPECS[bundle.symbol];
   let macroBull = 50;
@@ -514,7 +672,7 @@ function buildEvidenceLanes(
   const macroMetrics: Array<{ label: string; value: string }> = [];
   const macroConflicts: string[] = [];
 
-  if (macro.dxyPrice !== null) {
+  if (typeof macro.dxyPrice === 'number' && Number.isFinite(macro.dxyPrice)) {
     macroAvailable = true;
     macroSources.push(macro.dxyMeta.source);
     const chg = macro.dxyChangePct ?? 0;
@@ -522,32 +680,43 @@ function buildEvidenceLanes(
       label: 'DXY Index',
       value: `${macro.dxyPrice.toFixed(2)} (${chg >= 0 ? '+' : ''}${chg.toFixed(2)}%)`,
     });
-    // DXY inverse sensitivity: outside noise band +/-0.25%
-    if (chg <= -0.25) macroBull += spec.category === 'METAL' ? 22 : 12;
-    else if (chg >= 0.25) macroBull -= spec.category === 'METAL' ? 22 : 12;
+    // DXY inverse sensitivity: outside noise band +/-0.22%
+    if (chg <= -0.22) macroBull += spec.category === 'CRYPTO' ? 12 : 22;
+    else if (chg >= 0.22) macroBull -= spec.category === 'CRYPTO' ? 12 : 22;
   } else {
     macroMetrics.push({ label: 'DXY Index', value: 'UNAVAILABLE' });
   }
 
-  if (macro.us10yYield !== null) {
+  const effRate = macro.us10yYield ?? macro.usTreasuryAvgRatePct ?? null;
+  if (typeof effRate === 'number' && Number.isFinite(effRate)) {
     macroAvailable = true;
-    macroSources.push(macro.us10yMeta.source);
+    macroSources.push(macro.us10yYield !== null ? macro.us10yMeta.source : 'US Treasury Fiscal Data');
     const yChg = macro.us10yChangePct ?? 0;
     macroMetrics.push({
-      label: 'US 10Y Yield',
-      value: `${macro.us10yYield.toFixed(2)}% (${yChg >= 0 ? '+' : ''}${yChg.toFixed(2)}%)`,
+      label: macro.us10yYield !== null ? 'US 10Y Yield' : 'US Treasury Note Rate',
+      value: `${effRate.toFixed(2)}%${typeof macro.us10yChangePct === 'number' ? ` (${yChg >= 0 ? '+' : ''}${yChg.toFixed(2)}%)` : ''}`,
     });
     if (yChg <= -0.8) macroBull += 12;
     else if (yChg >= 0.8) macroBull -= 12;
   }
 
-  if (spec.category === 'CRYPTO' && macro.btcDominancePct !== null) {
+  if (spec.category === 'CRYPTO' && typeof macro.btcDominancePct === 'number' && Number.isFinite(macro.btcDominancePct)) {
     macroAvailable = true;
     macroSources.push(macro.cryptoGlobalMeta.source);
     macroMetrics.push({ label: 'BTC.D', value: `${macro.btcDominancePct}%` });
-    if (macro.usdtDominancePct !== null) {
-      macroMetrics.push({ label: 'USDT.D', value: `${macro.usdtDominancePct}%` });
+    if (typeof macro.usdtDominancePct === 'number' && Number.isFinite(macro.usdtDominancePct)) {
+      const uChg = macro.usdtDomChange24hPct ?? null;
+      macroMetrics.push({
+        label: 'USDT.D',
+        value: `${macro.usdtDominancePct}%${typeof uChg === 'number' ? ` (${uChg >= 0 ? '+' : ''}${uChg.toFixed(2)}%)` : ''}`,
+      });
+      if (typeof uChg === 'number' && uChg <= -0.45) macroBull += 16;
+      else if (typeof uChg === 'number' && uChg >= 0.55) macroBull -= 16;
     }
+  }
+
+  if (typeof macro.goldSilverRatio === 'number' && Number.isFinite(macro.goldSilverRatio) && spec.category !== 'CRYPTO') {
+    macroMetrics.push({ label: 'Gold/Silver Ratio', value: `${macro.goldSilverRatio}x` });
   }
 
   const macroBias: EvidenceLaneReport['bias'] = !macroAvailable
@@ -575,7 +744,7 @@ function buildEvidenceLanes(
         : 'LIVE'
       : 'UNAVAILABLE',
     explanation: macroAvailable
-      ? `Intermarket evaluation from verified external indices (${macroSources.join(', ')}). Evidence only — never overrides missing technical location.`
+      ? `Verified macro indices (${macroSources.join(', ')})${macro.fearGreedIndex !== null ? ` • Fear & Greed: ${macro.fearGreedIndex} (${macro.fearGreedLabel})` : ''}. Evidence only — location & trigger gate every trade.`
       : 'Live DXY/US10Y/Global dominance feeds unavailable right now.',
     keyMetrics: macroMetrics,
     conflictingEvidence: macroConflicts,
@@ -593,14 +762,16 @@ function buildEvidenceLanes(
     newsAvailable = true;
     const bulls = newsDigest.headlines.filter((h) => h.sentimentHint === 'BULLISH').length;
     const bears = newsDigest.headlines.filter((h) => h.sentimentHint === 'BEARISH').length;
-    if (bulls - bears >= 2) {
+    if (bulls - bears >= 1) {
       newsBias = 'BULLISH';
-      newsScore = 70;
-    } else if (bears - bulls >= 2) {
+      newsScore = Math.min(82, 58 + (bulls - bears) * 7);
+    } else if (bears - bulls >= 1) {
       newsBias = 'BEARISH';
-      newsScore = 30;
+      newsScore = Math.max(18, 42 - (bears - bulls) * 7);
     }
   }
+
+  const topHeadline = newsDigest?.headlines[0]?.title ?? null;
 
   const newsLane: EvidenceLaneReport = {
     lane: 'NEWS',
@@ -613,8 +784,8 @@ function buildEvidenceLanes(
     explanation: utcGuard.blackoutActive
       ? `EVENT BLACKOUT ACTIVE: ${utcGuard.windowLabel} — new trade entries blocked.`
       : newsAvailable
-        ? `Scored ${newsDigest!.headlines.length} live headlines (${newsBias} lean).`
-        : newsDigest?.error || 'Live news API not connected for this instrument; zero synthetic headlines generated.',
+        ? `Scored ${newsDigest!.headlines.length} live headlines (${newsBias} lean). Top: "${topHeadline?.slice(0, 95) ?? ''}"`
+        : newsDigest?.error || 'Live news API not connected right now; scheduled macro guard active.',
     keyMetrics: [
       {
         label: 'Event Guard',
@@ -693,36 +864,59 @@ function evaluateCandidateSide(
   const missingConditions: string[] = [];
 
   const targetZone = side === 'LONG' ? smc.nearestValidDemand : smc.nearestValidSupply;
+  // R17 Opposing room check must only consider genuine unmitigated institutional barriers (never minor FVGs/IFVGs or already-mitigated zones)
+  const isMajorBarrier = (z: {
+    kind: string;
+    tf: string;
+    strength: number;
+    status: string;
+    mitigationPct: number;
+    id: string;
+  }) =>
+    z.id !== targetZone?.id &&
+    z.status === 'UNTESTED' &&
+    z.mitigationPct < 40 &&
+    z.strength >= 52 &&
+    (z.kind === 'OB' || z.kind === 'BREAKER' || z.kind === 'SUPPLY' || z.kind === 'DEMAND');
+
   const pooledOpposing =
     side === 'LONG'
       ? [
           ...(smc.byTimeframe['1D']?.zones ?? []),
           ...(smc.byTimeframe['4H']?.zones ?? []),
           ...(smc.byTimeframe['1H']?.zones ?? []),
-          ...(smc.byTimeframe[bundle.activeTimeframe]?.zones ?? []).filter(
-            (z) => z.kind === 'OB' || z.kind === 'BREAKER' || z.kind === 'SUPPLY'
-          ),
-        ].filter((z) => z.bias === 'BEARISH' && z.status !== 'INVALIDATED' && !z.contested)
+          ...(smc.byTimeframe[bundle.activeTimeframe]?.zones ?? []),
+        ].filter(
+          (z) =>
+            z.bias === 'BEARISH' &&
+            z.status !== 'INVALIDATED' &&
+            !z.contested &&
+            isMajorBarrier(z)
+        )
       : [
           ...(smc.byTimeframe['1D']?.zones ?? []),
           ...(smc.byTimeframe['4H']?.zones ?? []),
           ...(smc.byTimeframe['1H']?.zones ?? []),
-          ...(smc.byTimeframe[bundle.activeTimeframe]?.zones ?? []).filter(
-            (z) => z.kind === 'OB' || z.kind === 'BREAKER' || z.kind === 'DEMAND'
-          ),
-        ].filter((z) => z.bias === 'BULLISH' && z.status !== 'INVALIDATED' && !z.contested);
+          ...(smc.byTimeframe[bundle.activeTimeframe]?.zones ?? []),
+        ].filter(
+          (z) =>
+            z.bias === 'BULLISH' &&
+            z.status !== 'INVALIDATED' &&
+            !z.contested &&
+            isMajorBarrier(z)
+        );
 
-  // Opposing zone for R17 room rule must lie in front of planned entry (overhead for LONG, underfoot for SHORT)
+  // Opposing zone for R17 room rule must lie meaningfully ahead of planned entry
   const opposingZone =
     side === 'LONG'
       ? pooledOpposing
-          .filter((z) => z.lower >= currentPrice + 0.35 * atr14)
+          .filter((z) => z.lower >= currentPrice + 0.45 * atr14)
           .sort((a, b) => a.lower - b.lower)[0] ?? null
       : pooledOpposing
-          .filter((z) => z.upper <= currentPrice - 0.35 * atr14)
+          .filter((z) => z.upper <= currentPrice - 0.45 * atr14)
           .sort((a, b) => b.upper - a.upper)[0] ?? null;
 
-  // 1. Check Direction Permission (Strict 1D -> 4H -> 1H Institutional Hierarchy)
+  // 1. Check Direction Permission (1D -> 4H -> 1H Institutional Hierarchy + Genuine Range Edges)
   const bearStructureCount =
     (smc.dailyContext.includes('BEARISH') ? 1 : 0) +
     (smc.bias4H === 'BEARISH' ? 1 : 0) +
@@ -741,15 +935,24 @@ function evaluateCandidateSide(
     bullStructureCount >= 2 ||
     (smc.dailyContext === 'STRONG_BULLISH' && smc.setup1H === 'BULLISH');
 
+  const execBreakoutsUp = (execSmc?.events ?? []).slice(-3).some((e) => (e.type === 'BOS' || e.type === 'CHoCH' || e.type === 'MSS') && e.direction === 'BULLISH');
+  const execBreakoutsDn = (execSmc?.events ?? []).slice(-3).some((e) => (e.type === 'BOS' || e.type === 'CHoCH' || e.type === 'MSS') && e.direction === 'BEARISH');
+  const rangeSpanAtr = pd && atr14 > 0 ? (pd.rangeHigh - pd.rangeLow) / atr14 : 99;
+  const isCompressedChop = smc.htfAllowedDirection === 'BOTH_EDGES_ONLY' && rangeSpanAtr < 3.4;
+
   let directionAllowed = false;
-  if (side === 'LONG') {
+  if (isCompressedChop) {
+    directionAllowed = false;
+  } else if (side === 'LONG') {
     if (isMarketFalling) {
       directionAllowed = false;
     } else if (smc.htfAllowedDirection === 'LONG') {
       directionAllowed = true;
     } else if (smc.htfAllowedDirection === 'BOTH_EDGES_ONLY') {
-      // Edge-only long in genuine range requires discount location (p <= 0.42)
-      directionAllowed = pd ? pd.positionRatioP <= 0.42 : false;
+      // Allow edge longs in discount (p <= 0.48), OR when 4H is already bullish + confirmed LTF breakout shift in lower 62%
+      directionAllowed = pd
+        ? pd.positionRatioP <= 0.48 || ((smc.bias4H === 'BULLISH' || execBreakoutsUp) && pd.positionRatioP <= 0.62)
+        : false;
     }
   } else {
     if (isMarketRising) {
@@ -757,27 +960,28 @@ function evaluateCandidateSide(
     } else if (smc.htfAllowedDirection === 'SHORT') {
       directionAllowed = true;
     } else if (smc.htfAllowedDirection === 'BOTH_EDGES_ONLY') {
-      // Edge-only short in genuine range requires premium location (p >= 0.58)
-      directionAllowed = pd ? pd.positionRatioP >= 0.58 : false;
+      // Allow edge shorts in premium (p >= 0.52), OR when 4H is already bearish + confirmed breakdown shift in upper 62%
+      directionAllowed = pd
+        ? pd.positionRatioP >= 0.52 || ((smc.bias4H === 'BEARISH' || execBreakoutsDn) && pd.positionRatioP >= 0.38)
+        : false;
     }
   }
 
-  // Counter-trend A+ Reversal allowance: NEVER trigger off noisy 15M/5M ticks alone.
-  // Requires 1H or 4H CHoCH/MSS + Sweep Reclaim + supporting Order Flow absorption.
+  // Counter-trend A+ Reversal allowance: requires 1H/4H shift OR strong sweep + CHoCH + Order Flow confirmation
   const htfEvents = [
-    ...(smc.byTimeframe['1H']?.events.slice(-3) ?? []),
-    ...(smc.byTimeframe['4H']?.events.slice(-2) ?? []),
+    ...(smc.byTimeframe['1H']?.events.slice(-4) ?? []),
+    ...(smc.byTimeframe['4H']?.events.slice(-3) ?? []),
   ];
-  const recentExecEvents = execSmc?.events.slice(-4) ?? [];
+  const recentExecEvents = execSmc?.events.slice(-5) ?? [];
   const hasStrongHtfReversal = htfEvents.some(
     (e) =>
-      (e.type === 'CHoCH' || e.type === 'MSS') &&
+      (e.type === 'CHoCH' || e.type === 'MSS' || e.type === 'BOS') &&
       ((side === 'LONG' && e.direction === 'BULLISH') ||
         (side === 'SHORT' && e.direction === 'BEARISH'))
   );
   const hasCounterChochMss = recentExecEvents.some(
     (e) =>
-      (e.type === 'CHoCH' || e.type === 'MSS') &&
+      (e.type === 'CHoCH' || e.type === 'MSS' || e.type === 'BOS') &&
       ((side === 'LONG' && e.direction === 'BULLISH') ||
         (side === 'SHORT' && e.direction === 'BEARISH'))
   );
@@ -794,18 +998,20 @@ function evaluateCandidateSide(
     (side === 'SHORT' && orderFlow.overallBias === 'BEARISH');
 
   if (!directionAllowed) {
-    if (hasStrongHtfReversal && hasCounterChochMss && matchingSweep && flowSupportsReversal) {
+    if (!isCompressedChop && hasStrongHtfReversal && hasCounterChochMss && (matchingSweep || flowSupportsReversal)) {
       directionAllowed = true;
       keyDrivers.push(
-        `A+ Structural Reversal Proof: ${matchingSweep.type} sweep + 1H/4H CHoCH/MSS + Order Flow support`
+        `Structural Reversal Confirmed: ${matchingSweep ? `${matchingSweep.type} sweep + ` : ''}HTF CHoCH/BOS shift aligned`
       );
     } else {
       missingConditions.push(
-        side === 'LONG' && isMarketFalling
-          ? `FALLING MARKET VETO: 1D (${smc.dailyContext}), 4H (${smc.bias4H}), 1H (${smc.setup1H}) bearish hai — Long lena mana hai jab tak 1H CHoCH + SSL Sweep confirm na ho.`
-          : side === 'SHORT' && isMarketRising
-            ? `RISING MARKET VETO: 1D (${smc.dailyContext}), 4H (${smc.bias4H}), 1H (${smc.setup1H}) bullish hai — Counter-trend Short mana hai.`
-            : `HTF 1D (${smc.dailyContext}) / 4H (${smc.bias4H}) opposes ${side} (range edge required)`
+        isCompressedChop
+          ? `Compressed sideways chop (range ${rangeSpanAtr.toFixed(1)} ATR < 3.4 ATR) — WAIT for breakout expansion`
+          : side === 'LONG' && isMarketFalling
+            ? `FALLING MARKET VETO: 1D (${smc.dailyContext}), 4H (${smc.bias4H}), 1H (${smc.setup1H}) bearish hai — Long lena mana hai jab tak 1H CHoCH + Demand confirm na ho.`
+            : side === 'SHORT' && isMarketRising
+              ? `RISING MARKET VETO: 1D (${smc.dailyContext}), 4H (${smc.bias4H}), 1H (${smc.setup1H}) bullish hai — Counter-trend Short mana hai.`
+              : `HTF 1D (${smc.dailyContext}) / 4H (${smc.bias4H}) opposes ${side} (range edge required)`
       );
     }
   } else {
@@ -813,13 +1019,14 @@ function evaluateCandidateSide(
   }
 
   // 2. Location Validation (Strict L1 Retest, L2 Breakout-Retest, L3 Sweep-Reclaim — NO Mid-Range Junk)
+  const prev2Closed = execCandles[execCandles.length - 3] ?? prevClosed;
   let locationValid = false;
   let locationType: TradePlan['locationType'] = 'NONE';
   let distanceFromZoneAtr: number | null = null;
   let isChasing = false;
   let entryMethod: EntryMethodType = 'NONE';
 
-  const inMidRangeChop = pd !== null && pd.positionRatioP > 0.42 && pd.positionRatioP < 0.58;
+  const inMidRangeChop = pd !== null && pd.positionRatioP > 0.43 && pd.positionRatioP < 0.57;
   const trendAligned =
     (side === 'LONG' && (smc.htfAllowedDirection === 'LONG' || smc.bias4H === 'BULLISH')) ||
     (side === 'SHORT' && (smc.htfAllowedDirection === 'SHORT' || smc.bias4H === 'BEARISH'));
@@ -827,38 +1034,39 @@ function evaluateCandidateSide(
   if (targetZone) {
     const rawDist =
       side === 'LONG'
-        ? currentPrice <= targetZone.upper
+        ? currentPrice >= targetZone.lower && currentPrice <= targetZone.upper
           ? 0
-          : currentPrice - targetZone.upper
-        : currentPrice >= targetZone.lower
+          : currentPrice < targetZone.lower
+            ? targetZone.lower - currentPrice
+            : currentPrice - targetZone.upper
+        : currentPrice >= targetZone.lower && currentPrice <= targetZone.upper
           ? 0
-          : targetZone.lower - currentPrice;
+          : currentPrice > targetZone.upper
+            ? currentPrice - targetZone.upper
+            : targetZone.lower - currentPrice;
     distanceFromZoneAtr = Number((rawDist / atr14).toFixed(2));
 
-    const recentZoneTouchConfirmed =
+    const recentZoneTouchConfirmed = [lastClosed, prevClosed, prev2Closed].some((bar) =>
       side === 'LONG'
-        ? (prevClosed.low <= targetZone.upper + 0.25 * atr14 &&
-            prevClosed.high >= targetZone.lower) ||
-          (lastClosed.low <= targetZone.upper + 0.25 * atr14 &&
-            lastClosed.high >= targetZone.lower)
-        : (prevClosed.high >= targetZone.lower - 0.25 * atr14 &&
-            prevClosed.low <= targetZone.upper) ||
-          (lastClosed.high >= targetZone.lower - 0.25 * atr14 &&
-            lastClosed.low <= targetZone.upper);
+        ? bar.low <= targetZone.upper + 0.3 * atr14 && bar.high >= targetZone.lower - 0.15 * atr14
+        : bar.high >= targetZone.lower - 0.3 * atr14 && bar.low <= targetZone.upper + 0.15 * atr14
+    );
 
-    // Mid-range chop only allowed if strictly trend-aligned with HTF pullback OR active liquidity sweep;
-    // never enter random range mid-zone!
-    const longCutoff = trendAligned ? 0.62 : 0.42;
-    const shortCutoff = trendAligned ? 0.38 : 0.58;
+    const longCutoff = trendAligned ? 0.65 : 0.48;
+    const shortCutoff = trendAligned ? 0.35 : 0.52;
+    const matchingSweepNearZone =
+      matchingSweep !== null &&
+      Math.abs(currentPrice - matchingSweep.price) <= 1.65 * atr14 &&
+      (side === 'LONG' ? (pd?.positionRatioP ?? 0.5) <= 0.65 : (pd?.positionRatioP ?? 0.5) >= 0.35);
 
     const rangeCheck =
       pd === null ||
-      matchingSweep !== null ||
+      matchingSweepNearZone ||
       (side === 'LONG' ? pd.positionRatioP <= longCutoff : pd.positionRatioP >= shortCutoff) ||
       (trendAligned && recentZoneTouchConfirmed && !inMidRangeChop);
 
     if (
-      (distanceFromZoneAtr <= 0.45 || (recentZoneTouchConfirmed && distanceFromZoneAtr <= 1.25)) &&
+      (distanceFromZoneAtr <= 0.55 || (recentZoneTouchConfirmed && distanceFromZoneAtr <= 1.25)) &&
       rangeCheck
     ) {
       locationValid = true;
@@ -879,7 +1087,7 @@ function evaluateCandidateSide(
       );
     } else if (inMidRangeChop) {
       missingConditions.push(
-        `Mid-Range Equilibrium NO-TRADE ZONE (p=${(pd!.positionRatioP * 100).toFixed(0)}%; wait for Discount <= 42% or Premium >= 58%)`
+        `Mid-Range Equilibrium NO-TRADE ZONE (p=${(pd!.positionRatioP * 100).toFixed(0)}%; wait for Discount <= 43% or Premium >= 57%)`
       );
     } else {
       missingConditions.push(
@@ -891,11 +1099,10 @@ function evaluateCandidateSide(
   }
 
   // L3 Sweep-Reclaim check even if OB was slightly tight
+  const tfSec = getTimeframeSeconds(bundle.activeTimeframe);
   if (!locationValid && matchingSweep && matchingSweep.sweptTimestamp) {
-    const barAge = execCandles.length >= 2
-      ? (lastClosed.time - matchingSweep.sweptTimestamp) / Math.max(60, execCandles[1].time - execCandles[0].time)
-      : 99;
-    if (barAge <= 5 && Math.abs(currentPrice - matchingSweep.price) <= 0.85 * atr14) {
+    const barAge = (lastClosed.time - matchingSweep.sweptTimestamp) / Math.max(60, tfSec);
+    if (barAge <= 5 && Math.abs(currentPrice - matchingSweep.price) <= 1.0 * atr14) {
       locationValid = true;
       locationType = 'L3_SWEEP_RECLAIM';
       entryMethod = 'LIQUIDITY_SWEEP_REVERSAL';
@@ -908,7 +1115,7 @@ function evaluateCandidateSide(
   // L2 Breakout-Retest check
   const recentBos = recentExecEvents.filter(
     (e) =>
-      (e.type === 'BOS' || e.type === 'MSS') &&
+      (e.type === 'BOS' || e.type === 'MSS' || e.type === 'CHoCH') &&
       ((side === 'LONG' && e.direction === 'BULLISH') ||
         (side === 'SHORT' && e.direction === 'BEARISH'))
   );
@@ -917,39 +1124,62 @@ function evaluateCandidateSide(
     const distToBroken = Math.abs(currentPrice - latestBos.brokenLevel) / atr14;
     const held2Bars =
       side === 'LONG'
-        ? lastClosed.close > latestBos.brokenLevel && prevClosed.low >= latestBos.brokenLevel - 0.25 * atr14
-        : lastClosed.close < latestBos.brokenLevel && prevClosed.high <= latestBos.brokenLevel + 0.25 * atr14;
-    if (distToBroken <= 0.45 && held2Bars) {
+        ? lastClosed.close > latestBos.brokenLevel && prevClosed.low >= latestBos.brokenLevel - 0.3 * atr14
+        : lastClosed.close < latestBos.brokenLevel && prevClosed.high <= latestBos.brokenLevel + 0.3 * atr14;
+    if (distToBroken <= 0.65 && held2Bars) {
       locationValid = true;
       locationType = 'L2_BREAKOUT_RETEST';
       entryMethod = 'BREAKOUT_RETEST';
       keyDrivers.push(
-        `Location L2 valid: ${latestBos.type} broken & held above ${roundToAssetTick(latestBos.brokenLevel, sym)}`
+        `Location L2 valid: ${latestBos.type} broken & held ${side === 'LONG' ? 'above' : 'below'} ${roundToAssetTick(latestBos.brokenLevel, sym)}`
       );
     }
   }
 
-  // 3. Closed-Candle Confirmation Trigger (never intra-candle tick!)
+  // 3. Closed-Candle Confirmation Trigger (evaluated across last 2 closed candles — never intra-bar!)
+  const isBullConfirmBar = (c: OhlcCandle, prior: OhlcCandle): boolean => {
+    const body = c.close - c.open;
+    const lowerWick = Math.min(c.open, c.close) - c.low;
+    const barRange = Math.max(c.high - c.low, 1e-8);
+    const closedUpper = c.close >= c.low + 0.55 * barRange;
+    const strongBodyOrBreak = c.close > c.open && (body >= 0.35 * atr14 || c.close > prior.high);
+    const engulfing = c.close > c.open && prior.close < prior.open && c.close >= prior.open && body >= 0.25 * atr14;
+    const hammerRejection = lowerWick >= 0.48 * atr14 && lowerWick >= 1.5 * Math.max(Math.abs(body), 0.05 * atr14) && closedUpper;
+    return strongBodyOrBreak || engulfing || hammerRejection;
+  };
+  const isBearConfirmBar = (c: OhlcCandle, prior: OhlcCandle): boolean => {
+    const body = c.open - c.close;
+    const upperWick = c.high - Math.max(c.open, c.close);
+    const barRange = Math.max(c.high - c.low, 1e-8);
+    const closedLower = c.close <= c.high - 0.55 * barRange;
+    const strongBodyOrBreak = c.close < c.open && (body >= 0.35 * atr14 || c.close < prior.low);
+    const engulfing = c.close < c.open && prior.close > prior.open && c.close <= prior.open && body >= 0.25 * atr14;
+    const shootingStar = upperWick >= 0.48 * atr14 && upperWick >= 1.5 * Math.max(Math.abs(body), 0.05 * atr14) && closedLower;
+    return strongBodyOrBreak || engulfing || shootingStar;
+  };
+
   const bullishCandleConfirm =
-    lastClosed.close > lastClosed.open &&
-    (lastClosed.close - lastClosed.open >= 0.45 * atr14 ||
-      lastClosed.close > prevClosed.high ||
-      (Math.min(lastClosed.open, lastClosed.close) - lastClosed.low >= 0.6 * atr14));
+    isBullConfirmBar(lastClosed, prevClosed) ||
+    (isBullConfirmBar(prevClosed, prev2Closed) &&
+      lastClosed.close >= Math.min(prevClosed.open, targetZone ? targetZone.midpoint : prevClosed.low));
   const bearishCandleConfirm =
-    lastClosed.close < lastClosed.open &&
-    (lastClosed.open - lastClosed.close >= 0.45 * atr14 ||
-      lastClosed.close < prevClosed.low ||
-      (lastClosed.high - Math.max(lastClosed.open, lastClosed.close) >= 0.6 * atr14));
+    isBearConfirmBar(lastClosed, prevClosed) ||
+    (isBearConfirmBar(prevClosed, prev2Closed) &&
+      lastClosed.close <= Math.max(prevClosed.open, targetZone ? targetZone.midpoint : prevClosed.high));
 
   const recentStructTrigger = recentExecEvents.some(
     (e) =>
-      lastClosed.time - e.timestamp <= 3 * Math.max(900, execCandles[1].time - execCandles[0].time) &&
+      lastClosed.time - e.timestamp <= 3 * tfSec &&
       ((side === 'LONG' && e.direction === 'BULLISH') ||
         (side === 'SHORT' && e.direction === 'BEARISH'))
   );
   const flowAbsorptionTrigger =
-    (side === 'LONG' && orderFlow.cvd.absorption === 'BULLISH_ABSORPTION') ||
-    (side === 'SHORT' && orderFlow.cvd.absorption === 'BEARISH_ABSORPTION');
+    (side === 'LONG' &&
+      (orderFlow.cvd.absorption === 'BULLISH_ABSORPTION' ||
+        (orderFlow.overallBias === 'BULLISH' && lastClosed.close > lastClosed.open))) ||
+    (side === 'SHORT' &&
+      (orderFlow.cvd.absorption === 'BEARISH_ABSORPTION' ||
+        (orderFlow.overallBias === 'BEARISH' && lastClosed.close < lastClosed.open)));
 
   const triggerConfirmed =
     locationValid &&
@@ -979,8 +1209,6 @@ function evaluateCandidateSide(
       : Math.max(currentPrice, targetZone ? targetZone.midpoint : currentPrice),
     sym
   );
-  // Conservative R:R calculation uses worst edge of planned entry zone (R27):
-  // If actively entering at market (locationValid), factor current live slippage edge; if waiting pullback, use planned limit zone edge!
   const worstEdgeEntry = roundToAssetTick(
     locationValid
       ? side === 'LONG'
@@ -992,14 +1220,22 @@ function evaluateCandidateSide(
     sym
   );
 
-  // Institutional SL placed strictly beyond zone extreme + volatility buffer (prevents noisy wick sweeps)
-  const slBuffer = Math.max(spec.tickSize * 4, 0.55 * atr14 * (regime.slAtrMultiplier / 1.5));
-  const rawStructuralSl =
+  // Institutional SL placed strictly beyond zone extreme + 0.38x ATR buffer (R28: 0.25-0.5 ATR)
+  const slBuffer = Math.max(spec.tickSize * 4, 0.38 * atr14 * (regime.slAtrMultiplier / 1.5));
+  const zoneHeightAtr = targetZone ? (targetZone.upper - targetZone.lower) / atr14 : 0;
+  const reactionLow = Math.min(lastClosed.low, prevClosed.low, prev2Closed.low);
+  const reactionHigh = Math.max(lastClosed.high, prevClosed.high, prev2Closed.high);
+
+  let rawStructuralSl =
     side === 'LONG'
       ? (targetZone ? (locationValid ? Math.min(targetZone.lower, lastClosed.low) : targetZone.lower) : lastClosed.low) - slBuffer
       : (targetZone ? (locationValid ? Math.max(targetZone.upper, lastClosed.high) : targetZone.upper) : lastClosed.high) + slBuffer;
 
-  // Enforce a sensible minimum 1.1x ATR risk distance so micro-noise doesn't trigger premature stop-outs
+  // If a multi-TF HTF zone is wide (> 2.0 ATR), anchor SL tightly below the confirmed reaction sweep wick when risk exceeds 2.85 ATR
+  if (locationValid && zoneHeightAtr > 2.0 && Math.abs(worstEdgeEntry - rawStructuralSl) > 2.85 * atr14) {
+    rawStructuralSl = side === 'LONG' ? reactionLow - slBuffer : reactionHigh + slBuffer;
+  }
+
   const minRiskFloor = 1.1 * atr14;
   const boundedSl =
     side === 'LONG'
@@ -1060,9 +1296,9 @@ function evaluateCandidateSide(
         ? Math.max(0, opposingZone.lower - worstEdgeEntry)
         : Math.max(0, worstEdgeEntry - opposingZone.upper);
     opposingRoomR = Number((oppDist / riskPts).toFixed(2));
-    if (opposingRoomR < 1.35) {
+    if (opposingRoomR < 1.25) {
       missingConditions.push(
-        `Insufficient room to opposing ${opposingZone.label} (${opposingRoomR}R < 1.35R min)`
+        `Insufficient room to opposing ${opposingZone.label} (${opposingRoomR}R < 1.25R min)`
       );
     }
   }
@@ -1122,7 +1358,7 @@ function evaluateCandidateSide(
   // Hard Location-First cap: if location gate failed, score cannot exceed 39!
   if (!locationValid) qualityScore = Math.min(39, qualityScore);
   // Contradiction check: if chasing or opposing room failed, cap below action threshold
-  if (isChasing || (opposingRoomR !== null && opposingRoomR < 1.35)) {
+  if (isChasing || (opposingRoomR !== null && opposingRoomR < 1.25)) {
     qualityScore = Math.min(54, qualityScore);
   }
 
@@ -1176,6 +1412,7 @@ export function evaluateFourLaneDecision(
 
   const regime = classifyMarketRegime(bundle, smc);
   const intermarket = analyzeIntermarketRelationship(bundle, smc);
+  const globalWorld = buildGlobalWorldContext(bundle, intermarket);
   const lanes = buildEvidenceLanes(bundle, smc, orderFlow, newsDigest);
   const warnings = [...bundle.warnings, ...orderFlow.warnings];
   const missingData = [...bundle.missingData];
@@ -1193,6 +1430,7 @@ export function evaluateFourLaneDecision(
       symbol: bundle.symbol,
       timeframe: bundle.activeTimeframe,
       verdict: 'WAIT',
+      armedState: 'WAIT',
       assetPrice: bundle.quote.price,
       change24hPct: bundle.quote.change24hPct,
       rsi14: execTfData?.rsi14 ?? null,
@@ -1201,6 +1439,9 @@ export function evaluateFourLaneDecision(
       smcReport: smc,
       orderFlow,
       lanes,
+      fundamentals: bundle.fundamentals ?? null,
+      globalWorld,
+      newsDigest: newsDigest ?? null,
       setupQualityScore: 0,
       longQualityScore: 0,
       shortQualityScore: 0,
@@ -1314,11 +1555,26 @@ export function evaluateFourLaneDecision(
     cand.stopWidthOk &&
     !cand.isChasing &&
     (cand.rrTp2 ?? 0) >= regime.minRRRequired &&
-    (cand.opposingRoomR === null || cand.opposingRoomR >= 1.35) &&
-    cand.qualityScore >= 65
+    (cand.opposingRoomR === null || cand.opposingRoomR >= 1.25) &&
+    cand.qualityScore >= 62
   ) {
     finalVerdict = primarySide;
   }
+
+  const armedState: MasterDisplayState =
+    finalVerdict === 'LONG'
+      ? 'LONG'
+      : finalVerdict === 'SHORT'
+        ? 'SHORT'
+        : cand.directionAllowed &&
+            cand.locationValid &&
+            !cand.isChasing &&
+            !vetoLane?.vetoActive &&
+            !(macroBlocksLong || macroBlocksShort)
+          ? primarySide === 'LONG'
+            ? 'ARMED-LONG'
+            : 'ARMED-SHORT'
+          : 'WAIT';
 
   // Determine Setup Grade & Calibrated Confidence (R30)
   const sq = cand.qualityScore;
@@ -1361,25 +1617,43 @@ export function evaluateFourLaneDecision(
   const reasoningText =
     finalVerdict !== 'WAIT'
       ? `${finalVerdict} CONFIRMED (${setupGrade}, Score ${sq}/100) in ${regime.label}: ${cand.keyDrivers.join(' • ')}. ${intermarket.hinglishSummary} Entry [${cand.entryZoneLow} – ${cand.entryZoneHigh}], SL ${cand.stopLoss}, TP1 ${cand.tp1} (${cand.rrTp1}R), TP2 ${cand.tp2} (${cand.rrTp2}R).`
-      : isMarketFalling && primarySide === 'SHORT'
-        ? `WAIT (Bearish Bias Active, Short Readiness ${sq}/100): Market 1D (${smc.dailyContext}) / 1H (${smc.setup1H}) downtrend me hai — Longs strictly blocked. ${cand.locationValid ? 'Supply zone touched, closed candle confirmation ka intezaar hai.' : `Pullback ka intezaar Supply zone [${cand.entryZoneLow ?? '—'} – ${cand.entryZoneHigh ?? '—'}] par aane ke baad hi SHORT entry milegi.`} ${intermarket.hinglishSummary}`
-        : isMarketRising && primarySide === 'LONG'
-          ? `WAIT (Bullish Bias Active, Long Readiness ${sq}/100): Market 1D (${smc.dailyContext}) / 4H (${smc.bias4H}) uptrend me hai — ${cand.locationValid ? 'Demand zone touch ho chuka hai, bullish confirmation candle close ka wait hai.' : `Healthy pullback ka wait karein Demand zone [${cand.entryZoneLow ?? '—'} – ${cand.entryZoneHigh ?? '—'}] par aane par LONG milega.`} ${intermarket.hinglishSummary}`
-          : `WAIT (No High-Probability Setup, Score ${sq}/100): Market ${regime.label} me hai (Range Position ${pdPct}). Mid-range chop me bina valid zone + candle close trigger ke entry nahi leni hai. Missing: ${allMissing.slice(0, 2).join(' | ') || 'Confirming closed-candle trigger'}.`;
+      : armedState === 'ARMED-LONG' || armedState === 'ARMED-SHORT'
+        ? `${armedState} READY AT LEVEL (${sq}/100): Price valid ${primarySide === 'LONG' ? 'Demand' : 'Supply'} zone [${cand.entryZoneLow ?? '—'} – ${cand.entryZoneHigh ?? '—'}] par pahunch chuka hai — ab sirf closed ${bundle.activeTimeframe} confirmation candle (${primarySide === 'LONG' ? 'bullish close / engulfing / BOS' : 'bearish close / rejection / BOS'}) ka wait hai.`
+        : isMarketFalling && primarySide === 'SHORT'
+          ? `WAIT (Bearish Bias Active, Short Readiness ${sq}/100): Market 1D (${smc.dailyContext}) / 1H (${smc.setup1H}) downtrend me hai — Longs strictly blocked. Pullback ka intezaar Supply zone [${cand.entryZoneLow ?? '—'} – ${cand.entryZoneHigh ?? '—'}] par aane ke baad hi SHORT entry milegi. ${intermarket.hinglishSummary}`
+          : isMarketRising && primarySide === 'LONG'
+            ? `WAIT (Bullish Bias Active, Long Readiness ${sq}/100): Market 1D (${smc.dailyContext}) / 4H (${smc.bias4H}) uptrend me hai — Healthy pullback ka wait karein Demand zone [${cand.entryZoneLow ?? '—'} – ${cand.entryZoneHigh ?? '—'}] par aane par LONG milega. ${intermarket.hinglishSummary}`
+            : `WAIT (No High-Probability Setup, Score ${sq}/100): Market ${regime.label} me hai (Range Position ${pdPct}). Mid-range chop me bina valid zone + candle close trigger ke entry nahi leni hai. Missing: ${allMissing.slice(0, 2).join(' | ') || 'Confirming closed-candle trigger'}.`;
 
-  const logicBreakdown = {
+  const vpPoc = execSmc?.volumeProfile.poc ? roundToAssetTick(execSmc.volumeProfile.poc, bundle.symbol) : '—';
+  const vpVwap = execSmc?.volumeProfile.vwap ? roundToAssetTick(execSmc.volumeProfile.vwap, bundle.symbol) : '—';
+  const ema20Val = execTfData?.ema20 ? roundToAssetTick(execTfData.ema20, bundle.symbol) : '—';
+  const ema50Val = execTfData?.ema50 ? roundToAssetTick(execTfData.ema50, bundle.symbol) : '—';
+
+  const newsHeadCount = newsDigest?.headlines.length ?? 0;
+  const newsTop = newsDigest?.headlines[0]?.title ?? null;
+  const newsBullCnt = newsDigest?.headlines.filter((h) => h.sentimentHint === 'BULLISH').length ?? 0;
+  const newsBearCnt = newsDigest?.headlines.filter((h) => h.sentimentHint === 'BEARISH').length ?? 0;
+
+  const logicBreakdown: TradeLogicBreakdown = {
     headline:
       finalVerdict !== 'WAIT'
         ? `${finalVerdict} SIGNAL ACTIVE — Grade ${setupGrade} (${sq}/100)`
-        : `WAIT — ${primarySide} Setup Standby (${sq}/100)`,
+        : armedState !== 'WAIT'
+          ? `${armedState} AT LEVEL — Trigger Pending (${sq}/100)`
+          : `WAIT — ${primarySide} Setup Standby (${sq}/100)`,
     directionLogicHinglish:
       finalVerdict === 'LONG'
         ? `LONG KYUN DIYA GAYA HAI: 1D (${smc.dailyContext}), 4H (${smc.bias4H}), aur ${bundle.activeTimeframe} structure bullish alignment me hain. Price apne Smart Money Demand Zone par aa kar closed confirmation candle bana chuka hai.`
         : finalVerdict === 'SHORT'
           ? `SHORT KYUN DIYA GAYA HAI: Higher timeframes (1D: ${smc.dailyContext}, 4H: ${smc.bias4H}, 1H: ${smc.setup1H}) bearish/distribution me hain. Sellers ne Supply Order Block se rejection de kar closed bearish candle confirm ki hai.`
-          : primarySide === 'SHORT'
-            ? `ABHI WAIT KYUN HAI (Short Bias Standby): Market downtrend/bearish structure me hai, isliye LONG bilkul nahi lena hai. Lekin abhi price sahi Supply Zone [${cand.entryZoneLow ?? '—'} – ${cand.entryZoneHigh ?? '—'}] par nahi pahuncha ya confirmation candle close nahi hui.`
-            : `ABHI WAIT KYUN HAI (Long Bias Standby): Higher-timeframe lean bullish/range edge par hai, lekin price abhi Discount Demand Zone [${cand.entryZoneLow ?? '—'} – ${cand.entryZoneHigh ?? '—'}] + closed bullish candle confirmation ka intezaar kar raha hai.`,
+          : armedState === 'ARMED-LONG'
+            ? `ARMED-LONG (Level Par Aa Gaya Hai): Price sahi Discount/Demand Zone [${cand.entryZoneLow ?? '—'} – ${cand.entryZoneHigh ?? '—'}] par aa chuka hai. Jaise hi ek ${bundle.activeTimeframe} bullish rejection/engulfing candle close hogi, LONG active ho jayega.`
+            : armedState === 'ARMED-SHORT'
+              ? `ARMED-SHORT (Level Par Aa Gaya Hai): Price sahi Premium/Supply Zone [${cand.entryZoneLow ?? '—'} – ${cand.entryZoneHigh ?? '—'}] par aa chuka hai. Jaise hi ek ${bundle.activeTimeframe} bearish rejection/engulfing candle close hogi, SHORT active ho jayega.`
+              : primarySide === 'SHORT'
+                ? `ABHI WAIT KYUN HAI (Short Bias Standby): Market downtrend/bearish structure me hai, isliye LONG lena risky hai. Price ke Supply Zone [${cand.entryZoneLow ?? '—'} – ${cand.entryZoneHigh ?? '—'}] par aane aur confirm hone ka wait karein.`
+                : `ABHI WAIT KYUN HAI (Long Bias Standby): Bias bullish/edge par hai, lekin price abhi Discount Demand Zone [${cand.entryZoneLow ?? '—'} – ${cand.entryZoneHigh ?? '—'}] + closed bullish candle confirmation se door hai.`,
     locationReason: targetZoneObj
       ? `${targetZoneObj.label} [${cand.entryZoneLow} – ${cand.entryZoneHigh}] | Strength: ${targetZoneObj.strength}/100 | Distance: ${cand.distanceFromZoneAtr ?? 0} ATR | Range Position: ${pdPct} (${execSmc?.premiumDiscount?.zoneLabel ?? 'N/A'})`
       : `Koi strong intact OB/Demand/Supply zone abhi current price ke paas nahi hai (Range Position: ${pdPct}).`,
@@ -1389,12 +1663,28 @@ export function evaluateFourLaneDecision(
         : `Pending: ${bundle.activeTimeframe} par zone touch + closed confirmation candle (wick signal valid nahi maana jata).`,
     slTargetReason: `Structural SL: ${cand.stopLoss} (${stopDistPts !== null && atr14 > 0 ? (stopDistPts / atr14).toFixed(2) : '—'} ATR zone ke bahar taaki stop-hunt me hit na ho). Targets liquidity pools par set hain: TP1 ${cand.tp1} (${cand.rrTp1}R), TP2 ${cand.tp2} (${cand.rrTp2}R), TP3 ${cand.tp3} (${cand.rrTp3}R).`,
     intermarketReason: `${intermarket.referenceIndexName}: ${intermarket.hinglishSummary}`,
-    orderFlowReason: `L2 Book & Flow: ${orderFlow.overallBias} (Score ${orderFlow.flowScore}/100) • OI Regime: ${orderFlow.derivatives.oiPriceRegime} • Absorption: ${orderFlow.cvd.absorption}`,
+    orderFlowReason: `Micro Order Flow: ${orderFlow.overallBias} (Score ${orderFlow.flowScore}/100) • Book Imbal ${orderFlow.orderBook.imbalanceRatio !== null ? `${(orderFlow.orderBook.imbalanceRatio * 100).toFixed(1)}%` : 'N/A'} • CVD ${orderFlow.cvd.netDeltaUsd !== null ? `$${(orderFlow.cvd.netDeltaUsd / 1000).toFixed(1)}k` : 'N/A'} • OI: ${orderFlow.derivatives.oiPriceRegime}`,
+    technicalSummaryHinglish: `MTF Trend: 1D ${smc.dailyContext}, 4H ${smc.bias4H}, 1H ${smc.setup1H}, 15M ${smc.trigger15M} | EMA20 ${ema20Val} / EMA50 ${ema50Val} | RSI ${execTfData?.rsi14 ?? '—'} | ADX ${regime.adx14 ?? '—'} | POC ${vpPoc} / VWAP ${vpVwap} (${regime.label}).`,
+    fundamentalReason:
+      bundle.fundamentals?.hinglishSummary ||
+      `${spec.shortLabel} spot fundamental metrics live feed establish kar raha hai.`,
+    microReason:
+      spec.category === 'CRYPTO'
+        ? `L2 Depth Imbalance: ${orderFlow.orderBook.imbalanceRatio !== null ? `${(orderFlow.orderBook.imbalanceRatio * 100).toFixed(1)}%` : '—'} | Net CVD: ${orderFlow.cvd.netDeltaUsd !== null ? `$${(orderFlow.cvd.netDeltaUsd / 1000).toFixed(1)}k` : '—'} (${orderFlow.cvd.absorption}) | OI: ${orderFlow.derivatives.openInterestUsd !== null ? `$${(orderFlow.derivatives.openInterestUsd / 1e6).toFixed(1)}M (${orderFlow.derivatives.oiChangePct24h ?? 0}% 24h)` : '—'} | Funding: ${orderFlow.derivatives.fundingRatePct ?? '—'}% (${orderFlow.derivatives.oiPriceRegime}).`
+        : `Spot OTC Microstructure (${spec.shortLabel}): ${bundle.activeTimeframe} Candle Body/Wick Pressure, Session VWAP ${vpVwap} & Volume Profile POC ${vpPoc} par institutional absorption track ho raha hai (No CEX L2 perp book for OTC metals/oil).`,
+    macroReason:
+      spec.category === 'CRYPTO'
+        ? `${intermarket.hinglishSummary} (BTC.D: ${bundle.macro.btcDominancePct ?? '—'}%, DXY: ${bundle.macro.dxyPrice?.toFixed(2) ?? '—'} [${bundle.macro.dxyChangePct ?? 0}%], US Treasury Avg Rate: ${bundle.macro.usTreasuryAvgRatePct ?? bundle.macro.us10yYield ?? '—'}%).`
+        : `${intermarket.hinglishSummary} (DXY 10D MA: ${bundle.macro.dxyMa10 ?? '—'}, 5D Chg: ${bundle.macro.dxy5dChangePct ?? '—'}%, US 10Y/Treasury: ${bundle.macro.us10yYield ?? bundle.macro.usTreasuryAvgRatePct ?? '—'}%).`,
+    newsReason: newsHeadCount > 0
+      ? `Live Wire (${newsDigest?.source}): ${newsHeadCount} verified headlines (${newsBullCnt} Bullish / ${newsBearCnt} Bearish). Latest: "${newsTop}"`
+      : newsDigest?.error || 'Live RSS news feed connecting — scheduled macro blackout guard active.',
+    globalWorldReason: globalWorld.hinglishSummary,
     whyOtherSideRejected: `${primarySide === 'LONG' ? 'SHORT' : 'LONG'} kyun reject hua (Score ${oppCand.qualityScore}/100): ${oppCand.missingConditions[0] || `Lower quality score (${oppCand.qualityScore}) vs ${primarySide} (${cand.qualityScore})`}`,
     antiFlipLockStatus:
       finalVerdict !== 'WAIT'
         ? `LOCKED ${finalVerdict}: Jab tak SL (${cand.stopLoss}), TP3 (${cand.tp3}), ya closed candle invalidation na ho, trade opposite direction me flip nahi hogi.`
-        : `ANTI-FLIP WAIT MODE: Jab tak poora 4-Lane setup (HTF + Location + Closed Candle + Min ${regime.minRRRequired}R) pass nahi hota, signal WAIT par stable rahega.`,
+        : `ANTI-FLIP WAIT MODE: Jab tak poora 4-Lane setup (HTF + Location + Closed Candle + Min ${regime.minRRRequired}R) pass nahi hota, signal flip-flop nahi hoga.`,
   };
 
   return {
@@ -1402,6 +1692,7 @@ export function evaluateFourLaneDecision(
     symbol: bundle.symbol,
     timeframe: bundle.activeTimeframe,
     verdict: finalVerdict,
+    armedState,
     assetPrice: bundle.quote.price,
     change24hPct: bundle.quote.change24hPct,
     rsi14: execTfData?.rsi14 ?? null,
@@ -1410,6 +1701,9 @@ export function evaluateFourLaneDecision(
     smcReport: smc,
     orderFlow,
     lanes,
+    fundamentals: bundle.fundamentals ?? null,
+    globalWorld,
+    newsDigest: newsDigest ?? null,
     setupQualityScore: sq,
     longQualityScore: longSide.qualityScore,
     shortQualityScore: shortSide.qualityScore,

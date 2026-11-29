@@ -7,6 +7,7 @@ import {
   FeedHealthStatus,
   LiveQuoteSnapshot,
   MacroMarketSnapshot,
+  MarketFundamentalsSnapshot,
   MultiTimeframeBundle,
   OhlcCandle,
   OrderBookLevel,
@@ -314,16 +315,12 @@ async function fetchJsonWithTimeout<T>(
 
 async function fetchViaCorsProxy<T>(
   targetUrl: string,
-  timeoutMs: number = 6000
+  timeoutMs: number = 2800
 ): Promise<{ ok: boolean; data: T | null; latencyMs: number; proxyUsed: string | null }> {
   const candidates = [
     {
       label: 'allorigins',
       url: `https://api.allorigins.win/raw?url=${encodeURIComponent(targetUrl)}`,
-    },
-    {
-      label: 'corsproxy',
-      url: `https://corsproxy.io/?url=${encodeURIComponent(targetUrl)}`,
     },
   ];
   for (const c of candidates) {
@@ -723,7 +720,7 @@ async function fetchYahooKlines(
         };
       }>;
     };
-  }>(targetUrl, 6000);
+  }>(targetUrl, 2600);
 
   const result = proxyRes.data?.chart?.result?.[0];
   const timestamps = result?.timestamp;
@@ -1120,9 +1117,11 @@ export async function fetchLiveQuoteSnapshot(
       for (const ySym of spec.yahooSymbols) {
         const yh = await fetchYahooKlines(ySym, '1D');
         if (yh && yh.regularPrice && yh.regularPrice > 0) {
+          const prevCandleClose =
+            yh.candles.length >= 2 ? yh.candles[yh.candles.length - 2].close : yh.prevClose;
           const chg =
-            yh.prevClose && yh.prevClose > 0
-              ? Number((((yh.regularPrice - yh.prevClose) / yh.prevClose) * 100).toFixed(2))
+            prevCandleClose && prevCandleClose > 0
+              ? Number((((yh.regularPrice - prevCandleClose) / prevCandleClose) * 100).toFixed(2))
               : null;
           const lastBar = yh.candles[yh.candles.length - 1];
           return {
@@ -1515,14 +1514,14 @@ export async function fetchDerivativesSnapshot(
     ),
   ]);
 
-  const markPrice = premRes.ok && premRes.data ? parseFloat(premRes.data.markPrice) : null;
-  const indexPrice = premRes.ok && premRes.data ? parseFloat(premRes.data.indexPrice) : null;
-  const fundingRate =
+  let markPrice = premRes.ok && premRes.data ? parseFloat(premRes.data.markPrice) : null;
+  let indexPrice = premRes.ok && premRes.data ? parseFloat(premRes.data.indexPrice) : null;
+  let fundingRate =
     premRes.ok && premRes.data ? parseFloat(premRes.data.lastFundingRate) : null;
   const oiContracts =
     oiRes.ok && oiRes.data ? parseFloat(oiRes.data.openInterest) : null;
   const refPrice = markPrice || spotPrice;
-  const oiUsd =
+  let oiUsd =
     oiContracts !== null && refPrice !== null ? oiContracts * refPrice : null;
 
   let oiChangePct24h: number | null = null;
@@ -1540,12 +1539,38 @@ export async function fetchDerivativesSnapshot(
   const takerRow =
     takerRes.ok && Array.isArray(takerRes.data) ? takerRes.data[takerRes.data.length - 1] : null;
 
+  let anyOk = oiRes.ok || premRes.ok;
+  let sourceLabel = `Binance USD-M Futures (${fSym})`;
+
+  // Bybit Linear Futures Fallback when Binance Futures endpoints are blocked/unavailable
+  if (!anyOk) {
+    const byRes = await fetchJsonWithTimeout<{
+      retCode: number;
+      result?: {
+        list?: Array<{
+          markPrice?: string;
+          indexPrice?: string;
+          openInterestValue?: string;
+          fundingRate?: string;
+        }>;
+      };
+    }>(`https://api.bybit.com/v5/market/tickers?category=linear&symbol=${fSym}`, 3200);
+    const item = byRes.ok && byRes.data?.retCode === 0 ? byRes.data.result?.list?.[0] : null;
+    if (item) {
+      markPrice = item.markPrice ? parseFloat(item.markPrice) : markPrice;
+      indexPrice = item.indexPrice ? parseFloat(item.indexPrice) : indexPrice;
+      oiUsd = item.openInterestValue ? parseFloat(item.openInterestValue) : oiUsd;
+      fundingRate = item.fundingRate ? parseFloat(item.fundingRate) : fundingRate;
+      anyOk = true;
+      sourceLabel = `Bybit Linear Perps (${fSym})`;
+    }
+  }
+
   const basisPct =
     markPrice && spotPrice && spotPrice > 0
       ? Number((((markPrice - spotPrice) / spotPrice) * 100).toFixed(4))
       : null;
 
-  const anyOk = oiRes.ok || premRes.ok;
   return {
     symbol,
     openInterestContracts: oiContracts,
@@ -1562,47 +1587,28 @@ export async function fetchDerivativesSnapshot(
     forceOrders: observedForceOrders,
     meta: anyOk
       ? {
-          source: `Binance USD-M Futures (${fSym})`,
+          source: sourceLabel,
           status: 'LIVE',
           lastUpdatedMs: Date.now(),
           stale: false,
           staleReason: null,
           proxyNote: null,
-          latencyMs: premRes.latencyMs || oiRes.latencyMs,
+          latencyMs: premRes.latencyMs || oiRes.latencyMs || 150,
         }
       : emptyMeta(`Binance USD-M Futures (${fSym})`, 'Derivatives endpoint unreachable'),
   };
 }
 
-// ---------- MACRO MARKET SNAPSHOT (DXY, 10Y Yields, BTC.D, USDT.D) ----------
+// ---------- MACRO MARKET SNAPSHOT (DXY, 10Y Yields, FX, BTC.D, USDT.D, FEAR & GREED) ----------
 
-async function fetchFrankfurterDxy(): Promise<{
-  dxy: number;
-  changePct: number | null;
-  meta: DataFeedMeta;
-} | null> {
-  // Official ICE US Dollar Index formula:
-  // DXY = 50.14348112 * (EURUSD)^(-0.576) * (USDJPY)^(0.136) * (GBPUSD)^(-0.119) * (USDCAD)^(0.091) * (USDSEK)^(0.042) * (USDCHF)^(0.036)
-  // With Frankfurter: rates are given from USD: EUR, JPY, GBP, CAD, SEK, CHF
-  // where EURUSD = 1/rates.EUR, GBPUSD = 1/rates.GBP
-  const res = await fetchJsonWithTimeout<{
-    amount: number;
-    base: string;
-    date: string;
-    rates: Record<string, number>;
-  }>('https://api.frankfurter.app/latest?from=USD&to=EUR,JPY,GBP,CAD,SEK,CHF', 3800);
-
-  if (!res.ok || !res.data?.rates) return null;
-  const r = res.data.rates;
+function computeIceDxyFromUsdRates(r: Record<string, number>): number | null {
   const eurUsd = r.EUR ? 1 / r.EUR : null;
   const usdJpy = r.JPY ?? null;
   const gbpUsd = r.GBP ? 1 / r.GBP : null;
   const usdCad = r.CAD ?? null;
   const usdSek = r.SEK ?? null;
   const usdChf = r.CHF ?? null;
-
   if (!eurUsd || !usdJpy || !gbpUsd || !usdCad || !usdSek || !usdChf) return null;
-
   const dxy =
     50.14348112 *
     Math.pow(eurUsd, -0.576) *
@@ -1611,19 +1617,132 @@ async function fetchFrankfurterDxy(): Promise<{
     Math.pow(usdCad, 0.091) *
     Math.pow(usdSek, 0.042) *
     Math.pow(usdChf, 0.036);
+  return Number.isFinite(dxy) ? Number(dxy.toFixed(2)) : null;
+}
 
-  const roundedDxy = Number(dxy.toFixed(2));
+async function fetchFrankfurterDxySeries(): Promise<{
+  dxy: number;
+  changePct: number | null;
+  change5dPct: number | null;
+  ma10: number | null;
+  eurUsd: number | null;
+  eurUsdChangePct: number | null;
+  usdJpy: number | null;
+  usdJpyChangePct: number | null;
+  usdInr: number | null;
+  meta: DataFeedMeta;
+} | null> {
+  const dEnd = new Date().toISOString().slice(0, 10);
+  const dStart = new Date(Date.now() - 21 * 86400 * 1000).toISOString().slice(0, 10);
+  const res = await fetchJsonWithTimeout<{
+    start_date?: string;
+    end_date?: string;
+    rates?: Record<string, Record<string, number>>;
+  }>(
+    `https://api.frankfurter.app/${dStart}..${dEnd}?from=USD&to=EUR,JPY,GBP,CAD,SEK,CHF,INR`,
+    3800
+  );
+
+  if (res.ok && res.data?.rates) {
+    const dates = Object.keys(res.data.rates).sort();
+    const dxySeries: Array<{
+      date: string;
+      dxy: number;
+      eurUsd: number;
+      usdJpy: number;
+      usdInr: number | null;
+    }> = [];
+
+    for (const dt of dates) {
+      const r = res.data.rates[dt];
+      const val = computeIceDxyFromUsdRates(r);
+      if (val !== null && r.EUR && r.JPY) {
+        dxySeries.push({
+          date: dt,
+          dxy: val,
+          eurUsd: Number((1 / r.EUR).toFixed(4)),
+          usdJpy: Number(r.JPY.toFixed(2)),
+          usdInr: r.INR ? Number(r.INR.toFixed(2)) : null,
+        });
+      }
+    }
+
+    if (dxySeries.length > 0) {
+      const last = dxySeries[dxySeries.length - 1];
+      const prev = dxySeries.length >= 2 ? dxySeries[dxySeries.length - 2] : null;
+      const d5 = dxySeries.length >= 6 ? dxySeries[dxySeries.length - 6] : dxySeries[0];
+      const maSlice = dxySeries.slice(-10);
+      const ma10 = Number(
+        (maSlice.reduce((s, x) => s + x.dxy, 0) / maSlice.length).toFixed(2)
+      );
+
+      const changePct =
+        prev && prev.dxy > 0
+          ? Number((((last.dxy - prev.dxy) / prev.dxy) * 100).toFixed(2))
+          : null;
+      const change5dPct =
+        d5 && d5.dxy > 0
+          ? Number((((last.dxy - d5.dxy) / d5.dxy) * 100).toFixed(2))
+          : null;
+      const eurUsdChangePct =
+        prev && prev.eurUsd > 0
+          ? Number((((last.eurUsd - prev.eurUsd) / prev.eurUsd) * 100).toFixed(2))
+          : null;
+      const usdJpyChangePct =
+        prev && prev.usdJpy > 0
+          ? Number((((last.usdJpy - prev.usdJpy) / prev.usdJpy) * 100).toFixed(2))
+          : null;
+
+      return {
+        dxy: last.dxy,
+        changePct,
+        change5dPct,
+        ma10,
+        eurUsd: last.eurUsd,
+        eurUsdChangePct,
+        usdJpy: last.usdJpy,
+        usdJpyChangePct,
+        usdInr: last.usdInr,
+        meta: {
+          source: 'Frankfurter Official ECB FX Basket (ICE Formula)',
+          status: 'LIVE',
+          lastUpdatedMs: Date.now(),
+          stale: false,
+          staleReason: null,
+          proxyNote: `DXY & Global FX computed through ${last.date} (vs 10D MA ${ma10})`,
+          latencyMs: res.latencyMs,
+        },
+      };
+    }
+  }
+
+  // Single-day fallback
+  const latestRes = await fetchJsonWithTimeout<{
+    date: string;
+    rates: Record<string, number>;
+  }>('https://api.frankfurter.app/latest?from=USD&to=EUR,JPY,GBP,CAD,SEK,CHF,INR', 3200);
+  if (!latestRes.ok || !latestRes.data?.rates) return null;
+  const r = latestRes.data.rates;
+  const dxy = computeIceDxyFromUsdRates(r);
+  if (dxy === null) return null;
   return {
-    dxy: roundedDxy,
+    dxy,
     changePct: null,
+    change5dPct: null,
+    ma10: null,
+    eurUsd: r.EUR ? Number((1 / r.EUR).toFixed(4)) : null,
+    eurUsdChangePct: null,
+    usdJpy: r.JPY ? Number(r.JPY.toFixed(2)) : null,
+    usdJpyChangePct: null,
+    usdInr: r.INR ? Number(r.INR.toFixed(2)) : null,
     meta: {
       source: 'Frankfurter Official FX Basket (ICE Formula)',
       status: 'LIVE',
       lastUpdatedMs: Date.now(),
       stale: false,
       staleReason: null,
-      proxyNote: `Calculated from EUR, JPY, GBP, CAD, SEK, CHF (${res.data.date})`,
-      latencyMs: res.latencyMs,
+      proxyNote: `Computed from EUR, JPY, GBP, CAD, SEK, CHF (${latestRes.data.date})`,
+      latencyMs: latestRes.latencyMs,
     },
   };
 }
@@ -1631,42 +1750,69 @@ async function fetchFrankfurterDxy(): Promise<{
 async function fetchCryptoDominancePaprika(): Promise<{
   btcDom: number | null;
   usdtDom: number | null;
+  usdtDomChange24hPct: number | null;
   totalMcap: number | null;
+  mcapChange24hPct: number | null;
   meta: DataFeedMeta;
 } | null> {
   const [globalRes, usdtRes] = await Promise.all([
     fetchJsonWithTimeout<{
       market_cap_usd?: number;
+      market_cap_change_24h?: number;
       bitcoin_percentage_of_market_cap?: number;
-    }>('https://api.coinpaprika.com/v1/global', 3800),
+    }>('https://api.coinpaprika.com/v1/global', 3500),
     fetchJsonWithTimeout<{
-      quotes?: { USD?: { market_cap?: number; percent_change_24h?: number } };
-    }>('https://api.coinpaprika.com/v1/tickers/usdt-tether', 3800),
+      quotes?: {
+        USD?: {
+          market_cap?: number;
+          market_cap_change_24h?: number;
+          percent_change_24h?: number;
+        };
+      };
+    }>('https://api.coinpaprika.com/v1/tickers/usdt-tether', 3500),
   ]);
 
   const totalMcap = globalRes.ok ? globalRes.data?.market_cap_usd ?? null : null;
+  const mcapChange24hPct =
+    globalRes.ok && typeof globalRes.data?.market_cap_change_24h === 'number'
+      ? Number(globalRes.data.market_cap_change_24h.toFixed(2))
+      : null;
   const btcDom = globalRes.ok
     ? globalRes.data?.bitcoin_percentage_of_market_cap ?? null
     : null;
   const usdtMcap = usdtRes.ok ? usdtRes.data?.quotes?.USD?.market_cap ?? null : null;
+  const usdtMcapChg =
+    usdtRes.ok && typeof usdtRes.data?.quotes?.USD?.market_cap_change_24h === 'number'
+      ? usdtRes.data.quotes.USD.market_cap_change_24h
+      : null;
 
   let usdtDom: number | null = null;
   if (totalMcap && usdtMcap && totalMcap > 0) {
     usdtDom = Number(((usdtMcap / totalMcap) * 100).toFixed(2));
   }
 
+  let usdtDomChange24hPct: number | null = null;
+  if (mcapChange24hPct !== null) {
+    const usdtChg = usdtMcapChg ?? 0;
+    // Exact relative dominance shift: (1 + usdtChg)/(1 + totalChg) - 1
+    const ratioChange = ((1 + usdtChg / 100) / Math.max(0.1, 1 + mcapChange24hPct / 100) - 1) * 100;
+    usdtDomChange24hPct = Number(ratioChange.toFixed(2));
+  }
+
   if (btcDom !== null) {
     return {
       btcDom: Number(btcDom.toFixed(2)),
       usdtDom,
+      usdtDomChange24hPct,
       totalMcap,
+      mcapChange24hPct,
       meta: {
         source: 'CoinPaprika Public Global & USDT Feed',
         status: 'LIVE',
         lastUpdatedMs: Date.now(),
         stale: false,
         staleReason: null,
-        proxyNote: 'Live global market cap & Tether dominance',
+        proxyNote: 'Live global market cap & Tether dominance flow',
         latencyMs: globalRes.latencyMs,
       },
     };
@@ -1683,63 +1829,130 @@ export async function fetchMacroMarketSnapshot(
     return cachedMacro.data;
   }
 
-  const [frankDxy, cgPaprika, dxyRes, us10yRes, cgGlobalRes] = await Promise.all([
-    fetchFrankfurterDxy(),
+  const [
+    frankDxy,
+    cgPaprika,
+    fngRes,
+    treasuryRes,
+    goldSpotRes,
+    silverSpotRes,
+    cgGlobalRes,
+    us10yRes,
+    sp500Res,
+  ] = await Promise.all([
+    fetchFrankfurterDxySeries(),
     fetchCryptoDominancePaprika(),
-    fetchYahooKlines('DX-Y.NYB', '1D'),
-    fetchYahooKlines('^TNX', '1D'),
+    fetchJsonWithTimeout<{
+      data?: Array<{ value?: string; value_classification?: string }>;
+    }>('https://api.alternative.me/fng/?limit=2', 2800),
+    fetchJsonWithTimeout<{
+      data?: Array<{ security_desc?: string; avg_interest_rate_amt?: string }>;
+    }>(
+      'https://api.fiscaldata.treasury.gov/services/api/fiscal_service/v2/accounting/od/avg_interest_rates?sort=-record_date&page[size]=8',
+      3000
+    ),
+    fetchJsonWithTimeout<{ price?: number }>('https://api.gold-api.com/price/XAU', 2500),
+    fetchJsonWithTimeout<{ price?: number }>('https://api.gold-api.com/price/XAG', 2500),
     fetchJsonWithTimeout<{
       data?: {
         total_market_cap?: { usd?: number };
+        market_cap_change_percentage_24h_usd?: number;
         market_cap_percentage?: { btc?: number; usdt?: number };
-        updated_at?: number;
       };
-    }>('https://api.coingecko.com/api/v3/global', 3500),
+    }>('https://api.coingecko.com/api/v3/global', 2800),
+    fetchYahooKlines('^TNX', '1D'),
+    fetchYahooKlines('^GSPC', '1D'),
   ]);
 
-  // DXY Resolution: Frankfurter official FX basket (first) or Yahoo DX-Y.NYB (second)
+  // DXY Resolution: Frankfurter official FX basket time series (primary, fast, CORS-free)
   let dxyPrice: number | null = null;
   let dxyChangePct: number | null = null;
+  let dxy5dChangePct: number | null = null;
+  let dxyMa10: number | null = null;
   let dxyMeta: DataFeedMeta;
 
   if (frankDxy) {
     dxyPrice = frankDxy.dxy;
     dxyChangePct = frankDxy.changePct;
+    dxy5dChangePct = frankDxy.change5dPct;
+    dxyMa10 = frankDxy.ma10;
     dxyMeta = frankDxy.meta;
-  } else if (dxyRes?.regularPrice) {
-    dxyPrice = dxyRes.regularPrice;
-    const dxyPrev = dxyRes.prevClose ?? null;
-    dxyChangePct =
-      dxyPrice && dxyPrev && dxyPrev > 0
-        ? Number((((dxyPrice - dxyPrev) / dxyPrev) * 100).toFixed(2))
-        : null;
-    dxyMeta = dxyRes.meta;
   } else {
     dxyMeta = emptyMeta('ICE US Dollar Index', 'DXY live feed unavailable');
   }
 
+  let usTreasuryAvgRatePct: number | null = null;
+  if (treasuryRes.ok && Array.isArray(treasuryRes.data?.data)) {
+    const notesRow =
+      treasuryRes.data.data.find((r) =>
+        (r.security_desc ?? '').toLowerCase().includes('treasury notes')
+      ) ??
+      treasuryRes.data.data.find((r) =>
+        (r.security_desc ?? '').toLowerCase().includes('treasury bonds')
+      );
+    if (notesRow?.avg_interest_rate_amt) {
+      const parsed = parseFloat(notesRow.avg_interest_rate_amt);
+      if (Number.isFinite(parsed)) usTreasuryAvgRatePct = Number(parsed.toFixed(2));
+    }
+  }
+
   const us10yYield = us10yRes?.regularPrice ?? null;
-  const us10yPrev = us10yRes?.prevClose ?? null;
+  const us10yPrev =
+    us10yRes && us10yRes.candles.length >= 2
+      ? us10yRes.candles[us10yRes.candles.length - 2].close
+      : null;
   const us10yChangePct =
     us10yYield && us10yPrev && us10yPrev > 0
       ? Number((((us10yYield - us10yPrev) / us10yPrev) * 100).toFixed(2))
       : null;
 
+  const sp500Price = sp500Res?.regularPrice ?? null;
+  const sp500Prev =
+    sp500Res && sp500Res.candles.length >= 2
+      ? sp500Res.candles[sp500Res.candles.length - 2].close
+      : null;
+  const sp500ChangePct =
+    sp500Price && sp500Prev && sp500Prev > 0
+      ? Number((((sp500Price - sp500Prev) / sp500Prev) * 100).toFixed(2))
+      : null;
+
+  // Fear & Greed Index
+  const fngItems = fngRes.ok && Array.isArray(fngRes.data?.data) ? fngRes.data.data : [];
+  const fearGreedIndex = fngItems[0]?.value ? parseInt(fngItems[0].value, 10) : null;
+  const fearGreedLabel = fngItems[0]?.value_classification ?? null;
+  const fearGreedPrev = fngItems[1]?.value ? parseInt(fngItems[1].value, 10) : null;
+
+  // Gold/Silver ratio
+  const xauPx = goldSpotRes.ok && goldSpotRes.data?.price ? goldSpotRes.data.price : null;
+  const xagPx = silverSpotRes.ok && silverSpotRes.data?.price ? silverSpotRes.data.price : null;
+  const goldSilverRatio =
+    xauPx && xagPx && xagPx > 0 ? Number((xauPx / xagPx).toFixed(2)) : null;
+
   // Dominance Resolution: CoinPaprika (first) or CoinGecko (second)
   let btcDom: number | null = null;
   let usdtDom: number | null = null;
+  let usdtDomChange24hPct: number | null = null;
   let totalMcap: number | null = null;
+  let cryptoMcapChange24hPct: number | null = null;
   let cryptoMeta: DataFeedMeta;
 
   if (cgPaprika) {
     btcDom = cgPaprika.btcDom;
     usdtDom = cgPaprika.usdtDom;
+    usdtDomChange24hPct = cgPaprika.usdtDomChange24hPct;
     totalMcap = cgPaprika.totalMcap;
+    cryptoMcapChange24hPct = cgPaprika.mcapChange24hPct;
     cryptoMeta = cgPaprika.meta;
   } else if (cgGlobalRes.ok && cgGlobalRes.data?.data) {
     btcDom = cgGlobalRes.data.data.market_cap_percentage?.btc ?? null;
     usdtDom = cgGlobalRes.data.data.market_cap_percentage?.usdt ?? null;
     totalMcap = cgGlobalRes.data.data.total_market_cap?.usd ?? null;
+    cryptoMcapChange24hPct =
+      typeof cgGlobalRes.data.data.market_cap_change_percentage_24h_usd === 'number'
+        ? Number(cgGlobalRes.data.data.market_cap_change_percentage_24h_usd.toFixed(2))
+        : null;
+    // Do NOT synthesize usdtDomChange24hPct from CoinGecko aggregate MCap change
+    usdtDomChange24hPct = null;
     cryptoMeta = {
       source: 'CoinGecko /api/v3/global',
       status: 'DELAYED',
@@ -1756,23 +1969,285 @@ export async function fetchMacroMarketSnapshot(
   const snapshot: MacroMarketSnapshot = {
     dxyPrice,
     dxyChangePct,
+    dxy5dChangePct,
+    dxyMa10,
     dxyMeta,
     us10yYield,
     us10yChangePct,
     us10yMeta: us10yRes
       ? us10yRes.meta
-      : emptyMeta('Yahoo Finance (^TNX)', 'US10Y yield feed unavailable'),
+      : emptyMeta(
+          usTreasuryAvgRatePct !== null
+            ? 'US Treasury Fiscal Data'
+            : 'Yahoo Finance (^TNX)',
+          usTreasuryAvgRatePct !== null
+            ? `Treasury Avg Note Rate ${usTreasuryAvgRatePct}% (10Y live quote deferred)`
+            : 'US10Y yield feed unavailable'
+        ),
     btcDominancePct: btcDom !== null ? Number(btcDom.toFixed(2)) : null,
     usdtDominancePct: usdtDom !== null ? Number(usdtDom.toFixed(2)) : null,
+    usdtDomChange24hPct,
     cryptoTotalMcapUsd: totalMcap,
+    cryptoMcapChange24hPct,
     cryptoGlobalMeta: cryptoMeta,
+    fearGreedIndex: Number.isFinite(fearGreedIndex) ? fearGreedIndex : null,
+    fearGreedLabel,
+    fearGreedPrev: Number.isFinite(fearGreedPrev) ? fearGreedPrev : null,
+    eurUsd: frankDxy?.eurUsd ?? null,
+    eurUsdChangePct: frankDxy?.eurUsdChangePct ?? null,
+    usdJpy: frankDxy?.usdJpy ?? null,
+    usdJpyChangePct: frankDxy?.usdJpyChangePct ?? null,
+    usdInr: frankDxy?.usdInr ?? null,
+    sp500Price,
+    sp500ChangePct,
+    goldSilverRatio,
+    usTreasuryAvgRatePct,
   };
 
   cachedMacro = { data: snapshot, fetchedAtMs: Date.now() };
   return snapshot;
 }
 
+// ---------- FUNDAMENTALS FETCHER (LIVE ON-CHAIN / SUPPLY / MACRO VALUATION) ----------
+
+const COINPAPRIKA_IDS: Partial<Record<DeeeprAssetSymbol, string>> = {
+  BTCUSDT: 'btc-bitcoin',
+  ETHUSDT: 'eth-ethereum',
+  SOLUSDT: 'sol-solana',
+  BNBUSDT: 'bnb-binance-coin',
+  XRPUSDT: 'xrp-xrp',
+};
+
+const fundamentalsCache = new Map<string, { data: MarketFundamentalsSnapshot; ts: number }>();
+
+export async function fetchAssetFundamentalsSnapshot(
+  symbol: DeeeprAssetSymbol,
+  dailyCandles: OhlcCandle[],
+  quotePrice: number | null,
+  macro: MacroMarketSnapshot,
+  forceRefresh: boolean = false
+): Promise<MarketFundamentalsSnapshot> {
+  const cached = fundamentalsCache.get(symbol);
+  if (!forceRefresh && cached && Date.now() - cached.ts < 90_000) {
+    return cached.data;
+  }
+
+  const spec = DEEEPR_ASSET_SPECS[symbol];
+  const cpId = COINPAPRIKA_IDS[symbol];
+
+  if (spec.category === 'CRYPTO' && cpId) {
+    const [tickerRes, mempoolFeesRes, mempoolDiffRes] = await Promise.all([
+      fetchJsonWithTimeout<{
+        total_supply?: number;
+        max_supply?: number;
+        beta_value?: number;
+        quotes?: {
+          USD?: {
+            volume_24h?: number;
+            market_cap?: number;
+            market_cap_change_24h?: number;
+            percent_change_7d?: number;
+            percent_change_30d?: number;
+            ath_price?: number;
+            percent_from_price_ath?: number;
+          };
+        };
+      }>(`https://api.coinpaprika.com/v1/tickers/${cpId}`, 3200),
+      symbol === 'BTCUSDT'
+        ? fetchJsonWithTimeout<{ fastestFee?: number; hourFee?: number }>(
+            'https://mempool.space/api/v1/fees/recommended',
+            2500
+          )
+        : Promise.resolve({ ok: false, data: null, latencyMs: 0, error: null }),
+      symbol === 'BTCUSDT'
+        ? fetchJsonWithTimeout<{ difficultyChange?: number }>(
+            'https://mempool.space/api/v1/difficulty-adjustment',
+            2500
+          )
+        : Promise.resolve({ ok: false, data: null, latencyMs: 0, error: null }),
+    ]);
+
+    const qUsd = tickerRes.ok ? tickerRes.data?.quotes?.USD : null;
+    const marketCapUsd = qUsd?.market_cap ?? null;
+    const volume24hUsd = qUsd?.volume_24h ?? null;
+    const volumeToMcapPct =
+      marketCapUsd && volume24hUsd && marketCapUsd > 0
+        ? Number(((volume24hUsd / marketCapUsd) * 100).toFixed(2))
+        : null;
+    const circulatingSupply = tickerRes.ok ? tickerRes.data?.total_supply ?? null : null;
+    const maxSupply =
+      tickerRes.ok && tickerRes.data?.max_supply && tickerRes.data.max_supply > 0
+        ? tickerRes.data.max_supply
+        : null;
+    const supplyIssuedPct =
+      circulatingSupply && maxSupply
+        ? Number(((circulatingSupply / maxSupply) * 100).toFixed(1))
+        : null;
+    const athPrice = qUsd?.ath_price ?? null;
+    const pctFromAth = qUsd?.percent_from_price_ath ?? null;
+    const change7dPct = qUsd?.percent_change_7d ?? null;
+    const change30dPct = qUsd?.percent_change_30d ?? null;
+    const betaValue =
+      tickerRes.ok && typeof tickerRes.data?.beta_value === 'number'
+        ? Number(tickerRes.data.beta_value.toFixed(2))
+        : null;
+    const marketCapChange24hPct =
+      typeof qUsd?.market_cap_change_24h === 'number'
+        ? Number(qUsd.market_cap_change_24h.toFixed(2))
+        : null;
+
+    const btcMempoolFeeSatVb =
+      mempoolFeesRes.ok && typeof mempoolFeesRes.data?.fastestFee === 'number'
+        ? mempoolFeesRes.data.fastestFee
+        : null;
+    const btcDifficultyRetargetPct =
+      mempoolDiffRes.ok && typeof mempoolDiffRes.data?.difficultyChange === 'number'
+        ? Number(mempoolDiffRes.data.difficultyChange.toFixed(2))
+        : null;
+
+    let fundamentalBias: MarketFundamentalsSnapshot['fundamentalBias'] = 'NEUTRAL';
+    if (
+      (marketCapChange24hPct !== null && marketCapChange24hPct >= 1.0 && (volumeToMcapPct ?? 0) >= 2.0) ||
+      (macro.usdtDomChange24hPct !== null && macro.usdtDomChange24hPct <= -0.5)
+    ) {
+      fundamentalBias = 'BULLISH';
+    } else if (
+      marketCapChange24hPct !== null &&
+      marketCapChange24hPct <= -1.5 &&
+      (change7dPct ?? 0) < -3
+    ) {
+      fundamentalBias = 'BEARISH';
+    }
+
+    const fngTxt =
+      macro.fearGreedIndex !== null && macro.fearGreedIndex !== undefined
+        ? `Fear&Greed ${macro.fearGreedIndex} (${macro.fearGreedLabel})`
+        : 'Sentiment live loading';
+    const athTxt =
+      athPrice && pctFromAth !== null
+        ? `ATH $${athPrice.toLocaleString()} se ${pctFromAth.toFixed(1)}% neeche`
+        : '';
+    const btcChainTxt =
+      symbol === 'BTCUSDT' && btcMempoolFeeSatVb !== null
+        ? ` • Mempool ${btcMempoolFeeSatVb} sat/vB, Difficulty adj ${btcDifficultyRetargetPct ?? '—'}%`
+        : '';
+
+    const hinglishSummary = marketCapUsd
+      ? `${spec.shortLabel} MCap $${(marketCapUsd / 1e9).toFixed(1)}B (${(marketCapChange24hPct ?? 0) >= 0 ? '+' : ''}${marketCapChange24hPct ?? 0}% 24h), Vol/MCap ${volumeToMcapPct ?? '—'}%, 7D ${change7dPct !== null ? `${change7dPct.toFixed(1)}%` : '—'}. ${athTxt}. ${fngTxt}${btcChainTxt}.`
+      : 'Fundamental feed unavailable right now.';
+
+    const out: MarketFundamentalsSnapshot = {
+      symbol,
+      status: tickerRes.ok ? 'LIVE' : 'UNAVAILABLE',
+      source:
+        symbol === 'BTCUSDT'
+          ? 'CoinPaprika Tickers + Mempool.space On-Chain'
+          : 'CoinPaprika Fundamental Telemetry',
+      fetchedAtMs: tickerRes.ok ? Date.now() : null,
+      marketCapUsd,
+      marketCapChange24hPct,
+      volume24hUsd,
+      volumeToMcapPct,
+      circulatingSupply,
+      maxSupply,
+      supplyIssuedPct,
+      athPrice,
+      pctFromAth,
+      change7dPct,
+      change30dPct,
+      betaValue,
+      btcMempoolFeeSatVb,
+      btcDifficultyRetargetPct,
+      goldSilverRatio: macro.goldSilverRatio ?? null,
+      realizedVol30dPct: null,
+      high30d: null,
+      low30d: null,
+      pctFrom30dHigh: null,
+      mcxParityInrNote: null,
+      fundamentalBias,
+      hinglishSummary,
+    };
+    fundamentalsCache.set(symbol, { data: out, ts: Date.now() });
+    return out;
+  }
+
+  // Metals & Energy Fundamentals derived from Live Daily OHLC + Gold-API + FX USD/INR + Treasury
+  const last30 = dailyCandles.slice(-30);
+  const high30d = last30.length > 0 ? Math.max(...last30.map((c) => c.high)) : null;
+  const low30d = last30.length > 0 ? Math.min(...last30.map((c) => c.low)) : null;
+  const pctFrom30dHigh =
+    quotePrice && high30d && high30d > 0
+      ? Number((((quotePrice - high30d) / high30d) * 100).toFixed(2))
+      : null;
+
+  let realizedVol30dPct: number | null = null;
+  if (last30.length >= 10) {
+    const rets: number[] = [];
+    for (let i = 1; i < last30.length; i++) {
+      if (last30[i - 1].close > 0) {
+        rets.push((last30[i].close - last30[i - 1].close) / last30[i - 1].close);
+      }
+    }
+    if (rets.length > 2) {
+      const mean = rets.reduce((a, b) => a + b, 0) / rets.length;
+      const variance = rets.reduce((s, r) => s + (r - mean) ** 2, 0) / rets.length;
+      realizedVol30dPct = Number((Math.sqrt(variance * 252) * 100).toFixed(1));
+    }
+  }
+
+  const mcxParityInrNote =
+    symbol === 'XAUUSD' && quotePrice && macro.usdInr
+      ? `Spot MCX Base Eq: ₹${Math.round((quotePrice / 31.1035) * macro.usdInr * 10).toLocaleString()}/10g (USD/INR ${macro.usdInr}, excl. custom duty/MCX prem)`
+      : null;
+
+  let fundamentalBias: MarketFundamentalsSnapshot['fundamentalBias'] = 'NEUTRAL';
+  if ((macro.dxyChangePct ?? 0) <= -0.2) fundamentalBias = 'BULLISH';
+  else if ((macro.dxyChangePct ?? 0) >= 0.3) fundamentalBias = 'BEARISH';
+
+  const ratioNote =
+    macro.goldSilverRatio !== null ? `Gold/Silver Ratio ${macro.goldSilverRatio}x` : 'Spot Fundamentals';
+  const dxyNote =
+    macro.dxyPrice !== null
+      ? `DXY ${macro.dxyPrice.toFixed(2)} (${macro.dxyChangePct !== null ? `${macro.dxyChangePct >= 0 ? '+' : ''}${macro.dxyChangePct}%` : 'flat'})`
+      : '';
+  const hinglishSummary = `${spec.shortLabel} 30D Range [${low30d?.toFixed(2) ?? '—'} – ${high30d?.toFixed(2) ?? '—'}] (${pctFrom30dHigh !== null ? `${pctFrom30dHigh}%` : '—'} from 30D High), 30D Vol ${realizedVol30dPct ?? '—'}%. ${ratioNote}${dxyNote ? ` • ${dxyNote}` : ''}${mcxParityInrNote ? ` • ${mcxParityInrNote}` : ''}.`;
+
+  const out: MarketFundamentalsSnapshot = {
+    symbol,
+    status: last30.length > 0 || macro.goldSilverRatio !== null ? 'LIVE' : 'UNAVAILABLE',
+    source: 'Gold-API + Frankfurter FX + Daily Realized OHLC + US Treasury',
+    fetchedAtMs: Date.now(),
+    marketCapUsd: null,
+    marketCapChange24hPct: null,
+    volume24hUsd: null,
+    volumeToMcapPct: null,
+    circulatingSupply: null,
+    maxSupply: null,
+    supplyIssuedPct: null,
+    athPrice: null,
+    pctFromAth: null,
+    change7dPct: null,
+    change30dPct: null,
+    betaValue: null,
+    btcMempoolFeeSatVb: null,
+    btcDifficultyRetargetPct: null,
+    goldSilverRatio: macro.goldSilverRatio ?? null,
+    realizedVol30dPct,
+    high30d,
+    low30d,
+    pctFrom30dHigh,
+    mcxParityInrNote,
+    fundamentalBias,
+    hinglishSummary,
+  };
+  fundamentalsCache.set(symbol, { data: out, ts: Date.now() });
+  return out;
+}
+
 // ---------- FULL MULTI-TIMEFRAME BUNDLE ORCHESTRATOR ----------
+
+// Tracks live XAU spot vs PAXG proxy ratio so Gold chart candles & WS ticks stay 100% aligned
+let latestXauPaxgRatio = 1;
 
 export async function fetchMultiTimeframeBundle(
   symbol: DeeeprAssetSymbol,
@@ -1802,17 +2277,59 @@ export async function fetchMultiTimeframeBundle(
   }
 
   // Enrich quote price/24h% from daily candle ONLY if spot quote returned null
-  const dailyCandles = candlesByTf['1D']?.candles ?? [];
-  const activeCandles = candlesByTf[activeTimeframe]?.candles ?? [];
+  const activeCandlesPre = candlesByTf[activeTimeframe]?.candles ?? [];
   const enrichedQuote: LiveQuoteSnapshot = { ...quote };
 
-  if (enrichedQuote.price === null && activeCandles.length > 0) {
-    enrichedQuote.price = activeCandles[activeCandles.length - 1].close;
+  if (enrichedQuote.price === null && activeCandlesPre.length > 0) {
+    enrichedQuote.price = activeCandlesPre[activeCandlesPre.length - 1].close;
     enrichedQuote.meta = {
       ...candlesByTf[activeTimeframe]!.meta,
       source: `${candlesByTf[activeTimeframe]!.meta.source} (Last Candle Close)`,
     };
   }
+
+  // Calibrate XAUUSD PAXG proxy candles onto exact Spot XAU/USD scale so quote & OB zones never diverge!
+  if (symbol === 'XAUUSD' && enrichedQuote.price !== null) {
+    const activeBucket = candlesByTf[activeTimeframe] ?? candlesByTf['1H'] ?? candlesByTf['15M'];
+    const refCandleClose =
+      activeBucket?.candles[activeBucket.candles.length - 1]?.close ?? null;
+    if (
+      activeBucket &&
+      activeBucket.meta.source.includes('PAXG') &&
+      refCandleClose &&
+      refCandleClose > 0
+    ) {
+      const ratio = enrichedQuote.price / refCandleClose;
+      if (Math.abs(ratio - 1) > 0.0005 && ratio >= 0.97 && ratio <= 1.03) {
+        latestXauPaxgRatio = ratio;
+        const spreadPts = Number((enrichedQuote.price - refCandleClose).toFixed(2));
+        for (const tfKey of tfsToFetch) {
+          const b = candlesByTf[tfKey];
+          if (!b || !b.meta.source.includes('PAXG') || b.candles.length === 0) continue;
+          const scaledRaw = b.candles.map((c) => ({
+            ...c,
+            open: Number((c.open * ratio).toFixed(2)),
+            high: Number((c.high * ratio).toFixed(2)),
+            low: Number((c.low * ratio).toFixed(2)),
+            close: Number((c.close * ratio).toFixed(2)),
+          }));
+          candlesByTf[tfKey] = buildTimeframeCandles(
+            symbol,
+            tfKey,
+            scaledRaw,
+            {
+              ...b.meta,
+              proxyNote: `PAXG/USD candles basis-calibrated to live XAU/USD spot (${spreadPts >= 0 ? '+' : ''}$${spreadPts})`,
+            }
+          );
+        }
+      } else {
+        latestXauPaxgRatio = 1;
+      }
+    }
+  }
+
+  const dailyCandles = candlesByTf['1D']?.candles ?? [];
   if (enrichedQuote.change24hPct === null && dailyCandles.length >= 2) {
     const prevDailyClose = dailyCandles[dailyCandles.length - 2].close;
     const refClose = enrichedQuote.price ?? dailyCandles[dailyCandles.length - 1].close;
@@ -1823,11 +2340,16 @@ export async function fetchMultiTimeframeBundle(
     }
   }
 
-  const derivatives = await fetchDerivativesSnapshot(
-    symbol,
-    enrichedQuote.price,
-    observedForceOrders
-  );
+  const [derivatives, fundamentals] = await Promise.all([
+    fetchDerivativesSnapshot(symbol, enrichedQuote.price, observedForceOrders),
+    fetchAssetFundamentalsSnapshot(
+      symbol,
+      dailyCandles,
+      enrichedQuote.price,
+      macro,
+      forceRefresh
+    ),
+  ]);
 
   const missingData: string[] = [];
   const warnings: string[] = [];
@@ -1872,6 +2394,7 @@ export async function fetchMultiTimeframeBundle(
     aggTrades,
     derivatives,
     macro,
+    fundamentals,
     dataHealthOverall,
     missingData,
     warnings,
@@ -1982,7 +2505,9 @@ export function subscribeLiveMarketStream(
         try {
           const msg = JSON.parse(evt.data);
           if (Array.isArray(msg) && msg[1]?.c?.[0]) {
-            const p = parseFloat(msg[1].c[0]);
+            const rawP = parseFloat(msg[1].c[0]);
+            const p =
+              symbol === 'XAUUSD' ? Number((rawP * latestXauPaxgRatio).toFixed(2)) : rawP;
             if (p > 0) {
               lastTickTimeMs = Date.now();
               onUpdate({
@@ -2025,14 +2550,15 @@ export function subscribeLiveMarketStream(
           if (!d) return;
 
           if (streamName.endsWith('@ticker')) {
-            const last = parseFloat(d.c);
+            const rawLast = parseFloat(d.c);
             const chg = parseFloat(d.P);
-            if (last > 0) {
+            if (rawLast > 0) {
               lastTickTimeMs = Date.now();
               if (symbol === 'XAUUSD') {
+                const spotCal = Number((rawLast * latestXauPaxgRatio).toFixed(2));
                 onUpdate({
                   symbol,
-                  price: last,
+                  price: spotCal,
                   change24hPct: Number(chg.toFixed(2)),
                   connected: true,
                 });

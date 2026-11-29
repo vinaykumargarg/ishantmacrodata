@@ -54,12 +54,17 @@ export const BestSetupsModal: React.FC<BestSetupsProps> = ({
           ) : (
             sorted.map((item) => {
               const spec = DEEEPR_ASSET_SPECS[item.symbol];
+              const disp = item.armedState ?? item.verdict;
               const badgeCls =
-                item.verdict === 'LONG'
+                disp === 'LONG'
                   ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
-                  : item.verdict === 'SHORT'
+                  : disp === 'SHORT'
                     ? 'bg-rose-500/20 text-rose-300 border-rose-500/40'
-                    : 'bg-amber-500/15 text-amber-300 border-amber-500/30';
+                    : disp === 'ARMED-LONG'
+                      ? 'bg-teal-500/20 text-teal-200 border-teal-400/40'
+                      : disp === 'ARMED-SHORT'
+                        ? 'bg-orange-500/20 text-orange-200 border-orange-400/40'
+                        : 'bg-amber-500/15 text-amber-300 border-amber-500/30';
               return (
                 <div
                   key={item.symbol}
@@ -72,7 +77,7 @@ export const BestSetupsModal: React.FC<BestSetupsProps> = ({
                         ${formatAssetPrice(item.assetPrice, item.symbol)}
                       </span>
                       <span className={`px-2 py-0.5 rounded border text-[10px] font-bold ${badgeCls}`}>
-                        {item.verdict} ({item.setupQualityScore}/100)
+                        {disp} ({item.setupQualityScore}/100)
                       </span>
                     </div>
                     <div className="text-[11px] text-slate-400 mt-1">

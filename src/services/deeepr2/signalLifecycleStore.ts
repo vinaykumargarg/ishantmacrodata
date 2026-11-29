@@ -484,6 +484,7 @@ export function reconcileDecisionWithLifecycle(
       effectiveDecision = {
         ...decision,
         verdict: 'WAIT',
+        armedState: 'WAIT',
         plan: {
           ...decision.plan,
           direction: 'WAIT',
@@ -499,6 +500,7 @@ export function reconcileDecisionWithLifecycle(
       effectiveDecision = {
         ...decision,
         verdict: 'WAIT',
+        armedState: 'WAIT',
         plan: {
           ...decision.plan,
           direction: 'WAIT',
@@ -525,6 +527,7 @@ export function reconcileDecisionWithLifecycle(
     effectiveDecision = {
       ...decision,
       verdict: lockedDir,
+      armedState: lockedDir,
       setupQualityScore: lockedSq,
       plan: {
         ...decision.plan,

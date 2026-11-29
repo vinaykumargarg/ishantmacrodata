@@ -3,7 +3,10 @@ import {
   Activity,
   BarChart3,
   BookOpen,
+  ExternalLink,
+  Globe,
   History,
+  Newspaper,
   Play,
   ShieldAlert,
   Trash2,
@@ -54,7 +57,7 @@ interface Props {
   onClosePaperOrder: (id: string) => void;
 }
 
-type BottomTabKey = 'MONITOR' | 'SMC_FLOW' | 'RISK' | 'LEDGER' | 'BACKTEST';
+type BottomTabKey = 'MONITOR' | 'SMC_FLOW' | 'GLOBAL_NEWS' | 'RISK' | 'LEDGER' | 'BACKTEST';
 
 export const Deeepr2BottomPanels: React.FC<Props> = ({
   symbol,
@@ -109,6 +112,7 @@ export const Deeepr2BottomPanels: React.FC<Props> = ({
           {[
             { id: 'MONITOR' as const, label: 'Active Monitor & Paper', icon: Activity },
             { id: 'SMC_FLOW' as const, label: 'MTF / SMC / Order Flow', icon: BarChart3 },
+            { id: 'GLOBAL_NEWS' as const, label: '360° Global, Fundamentals & News', icon: Globe },
             { id: 'RISK' as const, label: 'Capital Protection & Risk', icon: ShieldAlert },
             { id: 'LEDGER' as const, label: `Immutable Ledger (${closedCount})`, icon: History },
             { id: 'BACKTEST' as const, label: 'Walk-Forward Backtest', icon: BookOpen },
@@ -525,6 +529,240 @@ export const Deeepr2BottomPanels: React.FC<Props> = ({
                     ))}
                   </div>
                 </div>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {tab === 'GLOBAL_NEWS' && decision && (
+          <div className="space-y-4">
+            {/* Global World Barometer */}
+            <div className="bg-[#070a10] border border-[#1b2436] rounded-lg p-3.5 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h3 className="font-semibold text-slate-200 flex items-center gap-1.5">
+                  <Globe className="w-4 h-4 text-sky-400" />
+                  Global World Markets & Cross-Asset Macro Regime
+                </h3>
+                {decision.globalWorld && (
+                  <span
+                    className={`px-2 py-0.5 rounded text-[10px] font-bold border ${
+                      decision.globalWorld.riskRegime === 'RISK_ON'
+                        ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
+                        : decision.globalWorld.riskRegime === 'RISK_OFF'
+                          ? 'bg-rose-500/20 text-rose-300 border-rose-500/40'
+                          : 'bg-sky-500/15 text-sky-300 border-sky-500/30'
+                    }`}
+                  >
+                    GLOBAL: {decision.globalWorld.riskRegime}
+                  </span>
+                )}
+              </div>
+
+              <p className="text-[11px] text-amber-200/90 bg-[#0b0f17] border border-[#1b2436] rounded p-2.5 leading-relaxed">
+                {decision.globalWorld?.hinglishSummary ?? 'Global telemetry connecting...'}
+              </p>
+
+              <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-2 text-[11px]">
+                <div className="bg-[#0b0f17] p-2 rounded border border-[#1b2436]">
+                  <div className="text-slate-500 text-[10px]">ICE DXY (10D MA)</div>
+                  <div className="font-mono font-semibold text-slate-200">
+                    {decision.globalWorld?.dxyPrice !== null && decision.globalWorld?.dxyPrice !== undefined
+                      ? `${decision.globalWorld.dxyPrice.toFixed(2)} (${(decision.globalWorld.dxyChangePct ?? 0) >= 0 ? '+' : ''}${decision.globalWorld.dxyChangePct ?? 0}%)`
+                      : '—'}
+                  </div>
+                </div>
+                <div className="bg-[#0b0f17] p-2 rounded border border-[#1b2436]">
+                  <div className="text-slate-500 text-[10px]">USD/JPY Carry</div>
+                  <div className="font-mono font-semibold text-slate-200">
+                    {decision.globalWorld?.usdJpy !== null && decision.globalWorld?.usdJpy !== undefined
+                      ? `${decision.globalWorld.usdJpy} (${(decision.globalWorld.usdJpyChangePct ?? 0) >= 0 ? '+' : ''}${decision.globalWorld.usdJpyChangePct ?? 0}%)`
+                      : '—'}
+                  </div>
+                </div>
+                <div className="bg-[#0b0f17] p-2 rounded border border-[#1b2436]">
+                  <div className="text-slate-500 text-[10px]">EUR/USD & USD/INR</div>
+                  <div className="font-mono font-semibold text-slate-200">
+                    {decision.globalWorld?.eurUsd ?? '—'} / ₹{decision.globalWorld?.usdInr ?? '—'}
+                  </div>
+                </div>
+                <div className="bg-[#0b0f17] p-2 rounded border border-[#1b2436]">
+                  <div className="text-slate-500 text-[10px]">S&amp;P 500 / Treasury Rate</div>
+                  <div className="font-mono font-semibold text-slate-200">
+                    {decision.globalWorld?.sp500Price !== null && decision.globalWorld?.sp500Price !== undefined
+                      ? `${decision.globalWorld.sp500Price.toFixed(0)} (${(decision.globalWorld.sp500ChangePct ?? 0) >= 0 ? '+' : ''}${decision.globalWorld.sp500ChangePct ?? 0}%)`
+                      : decision.globalWorld?.usTreasuryAvgRatePct !== null && decision.globalWorld?.usTreasuryAvgRatePct !== undefined
+                        ? `US Rate ${decision.globalWorld.usTreasuryAvgRatePct}%`
+                        : '—'}
+                  </div>
+                </div>
+                <div className="bg-[#0b0f17] p-2 rounded border border-[#1b2436]">
+                  <div className="text-slate-500 text-[10px]">USDT.D / BTC.D</div>
+                  <div className="font-mono font-semibold text-slate-200">
+                    {decision.globalWorld?.usdtDominancePct ?? '—'}% / {decision.globalWorld?.btcDominancePct ?? '—'}%
+                  </div>
+                </div>
+                <div className="bg-[#0b0f17] p-2 rounded border border-[#1b2436]">
+                  <div className="text-slate-500 text-[10px]">Gold/Silver &amp; F&amp;G</div>
+                  <div className="font-mono font-semibold text-slate-200">
+                    {decision.globalWorld?.goldSilverRatio ?? '—'}x • F&amp;G {decision.globalWorld?.fearGreedIndex ?? '—'}
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+              {/* Asset Fundamental Valuation Card */}
+              <div className="bg-[#070a10] border border-[#1b2436] rounded-lg p-3.5 space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <h3 className="font-semibold text-slate-200">
+                    {spec.shortLabel} Fundamental Intelligence
+                  </h3>
+                  {decision.fundamentals && (
+                    <span className="text-[10px] px-2 py-0.5 rounded bg-sky-500/15 border border-sky-500/30 text-sky-300 font-semibold">
+                      {decision.fundamentals.fundamentalBias} • {decision.fundamentals.status}
+                    </span>
+                  )}
+                </div>
+                <p className="text-[11px] text-slate-300 bg-[#0b0f17] border border-[#1b2436] rounded p-2.5 leading-relaxed">
+                  {decision.fundamentals?.hinglishSummary ?? 'No fundamental feed connected.'}
+                </p>
+
+                {decision.fundamentals && (
+                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 text-[11px]">
+                    {spec.category === 'CRYPTO' ? (
+                      <>
+                        <div className="bg-[#0b0f17] p-2 rounded border border-[#1b2436]">
+                          <div className="text-slate-500 text-[10px]">Market Cap (24h)</div>
+                          <div className="font-mono font-semibold text-slate-200">
+                            {decision.fundamentals.marketCapUsd
+                              ? `$${(decision.fundamentals.marketCapUsd / 1e9).toFixed(1)}B (${(decision.fundamentals.marketCapChange24hPct ?? 0) >= 0 ? '+' : ''}${decision.fundamentals.marketCapChange24hPct ?? 0}%)`
+                              : '—'}
+                          </div>
+                        </div>
+                        <div className="bg-[#0b0f17] p-2 rounded border border-[#1b2436]">
+                          <div className="text-slate-500 text-[10px]">Vol / MCap Turnover</div>
+                          <div className="font-mono font-semibold text-slate-200">
+                            {decision.fundamentals.volumeToMcapPct !== null
+                              ? `${decision.fundamentals.volumeToMcapPct}%`
+                              : '—'}
+                          </div>
+                        </div>
+                        <div className="bg-[#0b0f17] p-2 rounded border border-[#1b2436]">
+                          <div className="text-slate-500 text-[10px]">ATH Drawdown</div>
+                          <div className="font-mono font-semibold text-rose-300">
+                            {decision.fundamentals.pctFromAth !== null
+                              ? `${decision.fundamentals.pctFromAth.toFixed(1)}%`
+                              : '—'}
+                          </div>
+                        </div>
+                        <div className="bg-[#0b0f17] p-2 rounded border border-[#1b2436]">
+                          <div className="text-slate-500 text-[10px]">Supply Issued / Beta</div>
+                          <div className="font-mono font-semibold text-slate-200">
+                            {decision.fundamentals.supplyIssuedPct !== null
+                              ? `${decision.fundamentals.supplyIssuedPct}%`
+                              : 'Uncapped'}{' '}
+                            / {decision.fundamentals.betaValue ?? '—'}
+                          </div>
+                        </div>
+                        <div className="bg-[#0b0f17] p-2 rounded border border-[#1b2436]">
+                          <div className="text-slate-500 text-[10px]">7D / 30D Change</div>
+                          <div className="font-mono font-semibold text-slate-200">
+                            {decision.fundamentals.change7dPct?.toFixed(1) ?? '—'}% /{' '}
+                            {decision.fundamentals.change30dPct?.toFixed(1) ?? '—'}%
+                          </div>
+                        </div>
+                        <div className="bg-[#0b0f17] p-2 rounded border border-[#1b2436]">
+                          <div className="text-slate-500 text-[10px]">On-Chain / F&amp;G</div>
+                          <div className="font-mono font-semibold text-slate-200">
+                            {decision.fundamentals.btcMempoolFeeSatVb !== null
+                              ? `${decision.fundamentals.btcMempoolFeeSatVb} sat/vB (${decision.fundamentals.btcDifficultyRetargetPct ?? '—'}%)`
+                              : `F&G ${decision.globalWorld?.fearGreedIndex ?? '—'}/100`}
+                          </div>
+                        </div>
+                      </>
+                    ) : (
+                      <>
+                        <div className="bg-[#0b0f17] p-2 rounded border border-[#1b2436]">
+                          <div className="text-slate-500 text-[10px]">30D Range Low–High</div>
+                          <div className="font-mono font-semibold text-slate-200">
+                            {formatAssetPrice(decision.fundamentals.low30d, symbol)} –{' '}
+                            {formatAssetPrice(decision.fundamentals.high30d, symbol)}
+                          </div>
+                        </div>
+                        <div className="bg-[#0b0f17] p-2 rounded border border-[#1b2436]">
+                          <div className="text-slate-500 text-[10px]">vs 30D High</div>
+                          <div className="font-mono font-semibold text-amber-300">
+                            {decision.fundamentals.pctFrom30dHigh !== null
+                              ? `${decision.fundamentals.pctFrom30dHigh}%`
+                              : '—'}
+                          </div>
+                        </div>
+                        <div className="bg-[#0b0f17] p-2 rounded border border-[#1b2436]">
+                          <div className="text-slate-500 text-[10px]">30D Realized Vol</div>
+                          <div className="font-mono font-semibold text-slate-200">
+                            {decision.fundamentals.realizedVol30dPct !== null
+                              ? `${decision.fundamentals.realizedVol30dPct}% ann.`
+                              : '—'}
+                          </div>
+                        </div>
+                      </>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              {/* Live Market News Wire */}
+              <div className="bg-[#070a10] border border-[#1b2436] rounded-lg p-3.5 space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <h3 className="font-semibold text-slate-200 flex items-center gap-1.5">
+                    <Newspaper className="w-4 h-4 text-amber-400" />
+                    Verified Live News Wire ({spec.shortLabel} &amp; Macro)
+                  </h3>
+                  <span className="text-[10px] text-slate-400 font-mono">
+                    {decision.newsDigest?.status ?? 'UNAVAILABLE'}
+                  </span>
+                </div>
+
+                {decision.newsDigest && decision.newsDigest.headlines.length > 0 ? (
+                  <div className="space-y-1.5 max-h-60 overflow-y-auto pr-1">
+                    {decision.newsDigest.headlines.map((h, i) => {
+                      const sCls =
+                        h.sentimentHint === 'BULLISH'
+                          ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/35'
+                          : h.sentimentHint === 'BEARISH'
+                            ? 'bg-rose-500/20 text-rose-300 border-rose-500/35'
+                            : 'bg-slate-800 text-slate-300 border-slate-700';
+                      return (
+                        <a
+                          key={i}
+                          href={h.url || '#'}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="block bg-[#0b0f17] border border-[#1b2436] hover:border-sky-500/40 rounded p-2 transition"
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <span className="text-[11px] text-slate-200 font-medium leading-snug">
+                              {h.title}
+                            </span>
+                            <ExternalLink className="w-3 h-3 text-slate-500 shrink-0 mt-0.5" />
+                          </div>
+                          <div className="mt-1 flex items-center justify-between text-[10px]">
+                            <span className="text-slate-500">
+                              {h.source} • {new Date(h.publishedAtMs).toLocaleTimeString()}
+                            </span>
+                            <span className={`px-1.5 py-0.5 rounded border font-bold text-[9px] ${sCls}`}>
+                              {h.sentimentHint}
+                            </span>
+                          </div>
+                        </a>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <div className="text-[11px] text-slate-400 py-8 text-center border border-dashed border-[#1b2436] rounded">
+                    {decision.newsDigest?.error ?? 'Live news wire unavailable — scheduled macro guard remains active.'}
+                  </div>
+                )}
               </div>
             </div>
           </div>

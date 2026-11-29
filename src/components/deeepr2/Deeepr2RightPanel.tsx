@@ -63,13 +63,18 @@ export const Deeepr2RightPanel: React.FC<Props> = ({
   const livePrice = quote?.price ?? decision.assetPrice;
   const chg24 = quote?.change24hPct ?? decision.change24hPct;
   const plan = decision.plan;
+  const displayState = decision.armedState ?? decision.verdict;
 
   const verdictStyle =
-    decision.verdict === 'LONG'
+    displayState === 'LONG'
       ? 'bg-emerald-500/15 border-emerald-500/50 text-emerald-300'
-      : decision.verdict === 'SHORT'
+      : displayState === 'SHORT'
         ? 'bg-rose-500/15 border-rose-500/50 text-rose-300'
-        : 'bg-amber-500/15 border-amber-500/40 text-amber-300';
+        : displayState === 'ARMED-LONG'
+          ? 'bg-teal-500/15 border-teal-400/50 text-teal-200'
+          : displayState === 'ARMED-SHORT'
+            ? 'bg-orange-500/15 border-orange-400/50 text-orange-200'
+            : 'bg-amber-500/15 border-amber-500/40 text-amber-300';
 
   const sqColor =
     decision.setupQualityScore >= 75
@@ -77,6 +82,15 @@ export const Deeepr2RightPanel: React.FC<Props> = ({
       : decision.setupQualityScore >= 55
         ? 'text-amber-400'
         : 'text-rose-400';
+
+  const stateSubLabel =
+    plan.setupGrade !== 'WAIT'
+      ? `[Grade ${plan.setupGrade}]`
+      : displayState === 'ARMED-LONG'
+        ? '[At Demand — Trigger Pending]'
+        : displayState === 'ARMED-SHORT'
+          ? '[At Supply — Trigger Pending]'
+          : '[Standby — No Trigger / Filter]';
 
   return (
     <div className="w-full lg:w-[400px] xl:w-[420px] shrink-0 bg-[#0b0f17] border border-[#1b2436] rounded-lg flex flex-col overflow-hidden text-xs">
@@ -169,9 +183,9 @@ export const Deeepr2RightPanel: React.FC<Props> = ({
                 )}
               </div>
               <div className="text-xl font-black tracking-wide mt-0.5">
-                {decision.verdict}{' '}
+                {displayState}{' '}
                 <span className="text-xs font-semibold opacity-80">
-                  {plan.setupGrade !== 'WAIT' ? `[Grade ${plan.setupGrade}]` : '[No Trigger / Filter]'}
+                  {stateSubLabel}
                 </span>
               </div>
             </div>
@@ -452,8 +466,8 @@ export const Deeepr2RightPanel: React.FC<Props> = ({
               </div>
               <div className="bg-[#0b0f17] border border-[#1b2436] rounded px-2 py-1">
                 <span className="text-slate-500">1H / Trigger: </span>
-                <span className={decision.verdict !== 'WAIT' ? 'text-emerald-300 font-semibold' : 'text-amber-300'}>
-                  {decision.smcReport.setup1H} • {decision.verdict !== 'WAIT' ? 'CONFIRMED' : 'WAITING'}
+                <span className={decision.verdict !== 'WAIT' ? 'text-emerald-300 font-semibold' : decision.armedState && decision.armedState !== 'WAIT' ? 'text-cyan-300 font-semibold' : 'text-amber-300'}>
+                  {decision.smcReport.setup1H} • {decision.verdict !== 'WAIT' ? 'CONFIRMED' : decision.armedState && decision.armedState !== 'WAIT' ? `${decision.armedState} (PENDING)` : 'WAITING'}
                 </span>
               </div>
             </div>
@@ -461,23 +475,51 @@ export const Deeepr2RightPanel: React.FC<Props> = ({
             {plan.logicBreakdown ? (
               <div className="space-y-1.5 text-[11px] leading-relaxed bg-[#0b0f17] border border-[#1b2436] rounded p-2.5 text-slate-300">
                 <div>
-                  <span className="font-bold text-sky-300">1. Direction Reason: </span>
+                  <span className="font-bold text-sky-300">1. Decision Reason: </span>
                   {plan.logicBreakdown.directionLogicHinglish}
                 </div>
+                {plan.logicBreakdown.technicalSummaryHinglish && (
+                  <div>
+                    <span className="font-bold text-indigo-300">2. Technical & Chart Structure: </span>
+                    {plan.logicBreakdown.technicalSummaryHinglish}
+                  </div>
+                )}
                 <div>
-                  <span className="font-bold text-emerald-300">2. Entry Location & Zone: </span>
-                  {plan.logicBreakdown.locationReason}
-                </div>
-                <div>
-                  <span className="font-bold text-amber-300">3. Trigger Candle Proof: </span>
-                  {plan.logicBreakdown.triggerProof}
+                  <span className="font-bold text-emerald-300">3. Entry Location & Trigger Proof: </span>
+                  {plan.logicBreakdown.locationReason} • {plan.logicBreakdown.triggerProof}
                 </div>
                 <div>
                   <span className="font-bold text-cyan-300">4. SL & Targets Logic: </span>
                   {plan.logicBreakdown.slTargetReason}
                 </div>
+                {plan.logicBreakdown.fundamentalReason && (
+                  <div>
+                    <span className="font-bold text-teal-300">5. Fundamentals: </span>
+                    {plan.logicBreakdown.fundamentalReason}
+                  </div>
+                )}
                 <div>
-                  <span className="font-bold text-purple-300">5. Opposite Side Rejected: </span>
+                  <span className="font-bold text-amber-300">6. Micro Flow (L2 / CVD / OI): </span>
+                  {plan.logicBreakdown.microReason ?? plan.logicBreakdown.orderFlowReason}
+                </div>
+                <div>
+                  <span className="font-bold text-fuchsia-300">7. Macro & Intermarket: </span>
+                  {plan.logicBreakdown.macroReason ?? plan.logicBreakdown.intermarketReason}
+                </div>
+                {plan.logicBreakdown.newsReason && (
+                  <div>
+                    <span className="font-bold text-orange-300">8. Live News Wire: </span>
+                    {plan.logicBreakdown.newsReason}
+                  </div>
+                )}
+                {plan.logicBreakdown.globalWorldReason && (
+                  <div>
+                    <span className="font-bold text-blue-300">9. Global World Context: </span>
+                    {plan.logicBreakdown.globalWorldReason}
+                  </div>
+                )}
+                <div>
+                  <span className="font-bold text-purple-300">10. Opposite Side Rejected: </span>
                   {plan.logicBreakdown.whyOtherSideRejected}
                 </div>
                 <div className="pt-1 border-t border-[#1b2436] text-[10px] text-slate-400">

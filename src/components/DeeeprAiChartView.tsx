@@ -281,6 +281,16 @@ export const DeeeprAiChartView: React.FC = () => {
     };
   }, [symbol, timeframe, runAnalysis]);
 
+  // Periodic closed-bar heartbeat so WAIT/ARMED transitions automatically on slow connections or 1H/4H bar boundaries
+  useEffect(() => {
+    const timer = setInterval(() => {
+      if (!loading) {
+        void runAnalysis(symbol, timeframe, false);
+      }
+    }, 60_000);
+    return () => clearInterval(timer);
+  }, [symbol, timeframe, loading, runAnalysis]);
+
   const dailyGuard = useMemo(
     () =>
       evaluateDailyRiskGuard(
