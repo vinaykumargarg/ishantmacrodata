@@ -340,6 +340,7 @@ export function analyzeSingleTimeframeSmc(
       events: [],
       zones: [],
       liquidityPools: [],
+      trendlines: [],
       premiumDiscount: null,
       volumeProfile: { poc: null, vah: null, val: null, vwap: null, sessionVwap: null },
       displacementDetected: false,

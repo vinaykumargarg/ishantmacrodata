@@ -1,19 +1,50 @@
 /**
- * DEEEPR GOLD ENTRY + REASON ENGINE v1 (XAUUSD: "KAHAN ENTRY, KAHAN SL, KAHAN TP, AUR KYON")
- * 
- * Strict Institutional Rulebook:
- * R1. Supplied data or verified live telemetry only (source + timestamp). Missing = null ("-"), never 0. Stale = STALE badge, 0 weight.
- * R2. LOCATION FIRST: valid zone first, then direction, trigger, risk. Mid-range (p between 0.45 and 0.55) = NO TRADE / WAIT.
- * R3. Closed-candle rule: trigger/BOS/CHoCH valid ONLY on close (>= 0.15 ATR beyond level). Wick = sweep.
- * R4. Mandatory "reason" field for every entry, SL, TP (level type, timeframe, factor).
- * R5. RR calculated from worst entry edge; minimum 1:2 to TP2 (counter-trend 1:3). RR insufficient = WAIT.
- * R6. Sources clearly labelled: REPORTED, PUBLISHED_VIEWS, ESTIMATED.
- * R7. News/events = information, unverified = weight 0. No hype/"sure-shot".
- * R8. Label = number. No direct LONG <-> SHORT flip (through WAIT).
- * R9. Educational research disclaimer; leveraged gold risk warning.
+ * DEEEPR GOLD ENTRY + REASON ENGINE v2 (XAUUSD LIVE INSTITUTIONAL WHY ENGINE)
+ *
+ * Strict Institutional Rulebook (DEEEPR v4):
+ * R1. Live verified telemetry only (Gold-API Spot, calibrated PAXG MTF candles, Frankfurter ICE DXY/FX,
+ *     US Treasury FiscalData, CFTC Disaggregated Gold Futures COT, FXStreet/MarketWatch RSS).
+ *     Missing / unobtainable data = null ("—"), zero fake numbers, weight 0.
+ * R2. LOCATION FIRST: valid demand/supply/sweep zone first, then HTF direction, closed-candle trigger,
+ *     then structural risk. Mid-range equilibrium (0.43 < p < 0.57) = NO TRADE / WAIT.
+ * R3. Closed-candle trigger: trigger/BOS/CHoCH valid ONLY on candle close (wick = sweep).
+ * R4. Every Entry, SL, TP carries explicit structural Reason + real worst-edge R:R (TP2 >= 2.0R).
+ * R5. Trading Modes:
+ *     - DAILY_70_80: Intraday 15M/1H expansion targets guided by real 14-day ADR (50–80 pt structural horizon).
+ *     - SWING_50_100: Multi-session 1H/4H positional targets toward HTF OB / PWH-PWL (50–100+ pt horizon).
+ *     No profit or daily points guarantees; honest walk-forward replay stats shown separately.
  */
 
-export type GoldEntrySetupFamily = 'G1_SWEEP_REVERSAL' | 'G2_PULLBACK_CONTINUATION' | 'G3_BREAKOUT_RETEST';
+import { runWalkForwardBacktest } from './deeepr2/backtestEngine';
+import {
+  evaluateFourLaneDecision,
+  fetchLiveNewsDigest,
+  getScheduledUtcMacroWindowStatus,
+} from './deeepr2/fourLaneDecisionEngine';
+import {
+  computeAtr14,
+  fetchMultiTimeframeBundle,
+  subscribeLiveMarketStream,
+} from './deeepr2/marketDataService';
+import { analyzeOrderFlow } from './deeepr2/orderFlowEngine';
+import { analyzeMultiTimeframeSmc } from './deeepr2/smcStructureEngine';
+import {
+  BacktestReport,
+  DeeeprTimeframe,
+  FeedHealthStatus,
+  InstitutionalZone,
+  LiveNewsDigestSummary,
+  LiveNewsHeadlineItem,
+  MasterDecisionPacket,
+  MultiTimeframeBundle,
+  OrderFlowReport,
+  SmcMultiTimeframeReport,
+} from './deeepr2/types';
+
+export type GoldEntrySetupFamily =
+  | 'G1_SWEEP_REVERSAL'
+  | 'G2_PULLBACK_CONTINUATION'
+  | 'G3_BREAKOUT_RETEST';
 
 export type ZoneGrade = 'A' | 'B' | 'NONE';
 
@@ -23,9 +54,11 @@ export type GoldAlignment = 'ALL_ALIGNED' | 'PARTIAL' | 'CONFLICT';
 
 export type DxyAlignment = 'ALIGNED' | 'CONFLICT' | 'ANOMALY';
 
-export type FactLabel = 'REPORTED' | 'DERIVED' | 'ESTIMATED' | 'PUBLISHED_VIEWS' | 'INFERENCE';
+export type FactLabel = 'REPORTED' | 'DERIVED' | 'ESTIMATED' | 'PUBLISHED_VIEWS' | 'UNAVAILABLE';
 
 export type ConfidenceBadge = 'LOW' | 'MEDIUM' | 'HIGH';
+
+export type GoldTradingMode = 'DAILY_70_80' | 'SWING_50_100';
 
 export interface EntryTranche {
   id: 'E1' | 'E2';
@@ -63,6 +96,7 @@ export interface PositionSizePlan {
 }
 
 export interface GoldTradePlan {
+  isStandbyArmedOnly: boolean;
   validTillIST: string;
   entries: EntryTranche[];
   avgEntry: number;
@@ -93,42 +127,70 @@ export interface WhyLayerScore {
 
 export interface DxyCrossCheck {
   dxyTrend: 'BULLISH' | 'BEARISH' | 'NEUTRAL';
-  dxyPrice: number;
+  dxyPrice: number | null;
+  dxyChange24hPct: number | null;
+  dxy5dChangePct: number | null;
+  dxyMa10: number | null;
+  dxySource: string;
   dxyKeyLevels: { level: number; type: string }[];
-  downsideRoomAtr: number;
-  upsideRoomAtr: number;
+  downsideRoomAtr: number | null;
+  upsideRoomAtr: number | null;
   triggersDown: string[];
   triggersUp: string[];
   alignmentWithGold: DxyAlignment;
-  invalidationDxyLevel: number;
+  invalidationDxyLevel: number | null;
   correlations: {
-    xauDxy30d: number;
-    xauRealYield30d: number;
+    xauDxy30d: number | null;
+    xauRealYield30d: number | null;
   };
   dxyCanGoDownHinglish: string;
   dxyCanGoUpHinglish: string;
 }
 
+export interface LiveCftcGoldCot {
+  status: 'LIVE' | 'UNAVAILABLE';
+  source: string;
+  reportDate: string | null;
+  reportWeekLabel: string | null;
+  managedMoneyLong: number | null;
+  managedMoneyShort: number | null;
+  managedMoneyNet: number | null;
+  managedMoneyWowDelta: number | null;
+  percentile3y: number | null;
+  weeksSampled: number;
+  swapDealersNet: number | null;
+  openInterest: number | null;
+  nonReportableLongPct: number | null;
+  fetchedAtMs: number;
+}
+
 export interface PositionsMap {
   cot: {
-    managedMoneyNetContracts: number;
-    managedMoneyPercentile3y: number;
-    swapDealersNetContracts: number;
-    openInterestTotal: number;
+    status: 'LIVE' | 'UNAVAILABLE';
+    managedMoneyNetContracts: number | null;
+    managedMoneyWowDelta: number | null;
+    managedMoneyPercentile3y: number | null;
+    swapDealersNetContracts: number | null;
+    openInterestTotal: number | null;
     dataDate: string;
     lag: string;
     label: FactLabel;
+    source: string;
   };
   etf: {
-    gldTonnesChange7d: number;
-    totalVaultTonnes: number;
-    weeklyFlowUsd: number;
+    status: 'UNAVAILABLE';
+    gldTonnesChange7d: number | null;
+    totalVaultTonnes: number | null;
+    weeklyFlowUsd: number | null;
+    note: string;
     label: FactLabel;
   };
   options: {
-    putCallRatio: number;
-    maxPainLevel: number;
+    status: 'UNAVAILABLE';
+    putCallRatio: number | null;
+    maxPainLevel: number | null;
     bigStrikes: { strike: number; oiContracts: number; type: 'CALL' | 'PUT' }[];
+    note: string;
     label: FactLabel;
   };
   bankViews: {
@@ -140,16 +202,18 @@ export interface PositionsMap {
     label: 'PUBLISHED_VIEWS';
   }[];
   crowd: {
-    retailLongPct: number;
-    percentile: number;
+    status: 'LIVE' | 'UNAVAILABLE';
+    retailLongPct: number | null;
+    percentile: number | null;
     venue: string;
     trapZones: { levelLow: number; levelHigh: number; note: string }[];
-    label: 'ESTIMATED';
+    label: FactLabel;
   };
   centralBanks: {
-    netBuyingTrendTonnes: number;
+    status: 'UNAVAILABLE';
+    netBuyingTrendTonnes: number | null;
     topFacts: string[];
-    label: 'REPORTED';
+    label: FactLabel;
   };
 }
 
@@ -163,14 +227,74 @@ export interface MacroCalendarEventRecord {
   isInsideNoTradeWindow: boolean;
 }
 
+export interface DailyAdrMetrics {
+  adr14Pts: number | null;
+  todayRangePts: number | null;
+  todayHigh: number | null;
+  todayLow: number | null;
+  remainingRoomPts: number | null;
+  atr15m: number | null;
+  atr1h: number | null;
+  atr4h: number | null;
+  captureTargetWindow: string;
+}
+
+export interface PriceLadderLevel {
+  price: number;
+  label: string;
+  tf: string;
+  kind: 'SUPPLY' | 'DEMAND' | 'CURRENT' | 'EQUILIBRIUM' | 'SL' | 'TP' | 'POOL';
+  distancePts: number;
+}
+
+export interface MtfStructureSummary {
+  tf: DeeeprTimeframe;
+  trend: string;
+  ema20: number | null;
+  ema50: number | null;
+  rsi14: number | null;
+  atr14: number | null;
+  biasDetail: string;
+}
+
 export interface MasterGoldEntryOutput {
   asOfIST: string;
+  evaluatedAtMs: number;
   asset: 'XAUUSD';
   currentPrice: number;
+  change24hPct: number | null;
+  isLiveData: boolean;
+  feedHealth: 'LIVE' | 'DELAYED' | 'SIMULATED' | 'UNAVAILABLE';
+  dataSourceSummary: string;
+  priceNote: string | null;
+  tradingMode: GoldTradingMode;
+  execTimeframe: DeeeprTimeframe;
   session: 'LONDON_OPEN' | 'NY_OPEN' | 'ASIAN_CHOP' | 'OVERLAP' | 'WEEKEND_CLOSED';
   masterVerdict: 'LONG' | 'SHORT' | 'WAIT' | 'ARMED_LONG' | 'ARMED_SHORT';
+  adrMetrics: DailyAdrMetrics;
+  macroContext: {
+    mcxInrPer10g: number | null;
+    usdInrRate: number | null;
+    eurUsd: number | null;
+    usdJpy: number | null;
+    goldSilverRatio: number | null;
+    usTreasuryYieldPct: number | null;
+    sp500Price: number | null;
+    sp500ChangePct: number | null;
+    globalRegime: string;
+  };
+  mtfStructure: MtfStructureSummary[];
+  priceLadder: PriceLadderLevel[];
+  armedLevels: {
+    longLevel: number | null;
+    longCondition: string;
+    shortLevel: number | null;
+    shortCondition: string;
+  };
   location: {
     htfBias: 'BULLISH' | 'BEARISH' | 'RANGE';
+    rangeLow: number;
+    rangeHigh: number;
     rangePositionP: number;
     zoneGrade: ZoneGrade;
     zone: {
@@ -196,6 +320,7 @@ export interface MasterGoldEntryOutput {
   why: {
     longScore: number;
     shortScore: number;
+    activeScore: number;
     alignment: GoldAlignment;
     layers: Record<string, WhyLayerScore>;
     reasonsFor: string[];
@@ -204,11 +329,29 @@ export interface MasterGoldEntryOutput {
   };
   dxyCheck: DxyCrossCheck;
   positionsMap: PositionsMap;
+  liveNews: {
+    status: FeedHealthStatus;
+    source: string;
+    headlines: LiveNewsHeadlineItem[];
+  };
   events: {
     next24h: MacroCalendarEventRecord[];
     noTradeWindows: string[];
     fridayWeekendRiskActive: boolean;
+    blackoutActive: boolean;
+    blackoutLabel: string | null;
   };
+  walkForwardProof: {
+    barsTested: number;
+    sampleSize: number;
+    wins: number;
+    losses: number;
+    winRatePct: number | null;
+    profitFactor: number | null;
+    avgR: number | null;
+    netReturnPct: number | null;
+    statusMessage: string;
+  } | null;
   confidence: ConfidenceBadge;
   confidenceBasis: string;
   hinglishReportSections: {
@@ -229,8 +372,114 @@ export interface MasterGoldEntryOutput {
   disclaimer: string;
 }
 
+// Re-export live streaming helper so component uses one canonical Gold stream
+export {
+  evaluateFourLaneDecision,
+  fetchLiveNewsDigest,
+  fetchMultiTimeframeBundle,
+  runWalkForwardBacktest,
+  subscribeLiveMarketStream,
+  analyzeMultiTimeframeSmc,
+  analyzeOrderFlow,
+};
+
 // ============================================================================
-// 1. HELPER CALCULATIONS & RULES (RR Worst Edge, Range P, Confluence)
+// 1. LIVE CFTC DISAGGREGATED GOLD COT FETCHER (Direct Official CORS API)
+// ============================================================================
+
+let cftcCache: { data: LiveCftcGoldCot; fetchedAtMs: number } | null = null;
+const CFTC_CACHE_TTL_MS = 10 * 60 * 1000;
+
+export async function fetchLiveCftcGoldCot(forceRefresh: boolean = false): Promise<LiveCftcGoldCot> {
+  if (!forceRefresh && cftcCache && Date.now() - cftcCache.fetchedAtMs < CFTC_CACHE_TTL_MS) {
+    return cftcCache.data;
+  }
+
+  try {
+    const url =
+      'https://publicreporting.cftc.gov/resource/72hh-3qpy.json?cftc_contract_market_code=088691&%24limit=156&%24order=report_date_as_yyyy_mm_dd+DESC';
+    const res = await fetch(url, { signal: AbortSignal.timeout(5000) });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const rows = (await res.json()) as Array<Record<string, string>>;
+    if (!Array.isArray(rows) || rows.length === 0) throw new Error('Empty CFTC response');
+
+    const cur = rows[0];
+    const prev = rows[1];
+
+    const mmLong = Number(cur.m_money_positions_long_all);
+    const mmShort = Number(cur.m_money_positions_short_all);
+    const mmNet = Number.isFinite(mmLong) && Number.isFinite(mmShort) ? mmLong - mmShort : null;
+
+    const prevMmLong = prev ? Number(prev.m_money_positions_long_all) : NaN;
+    const prevMmShort = prev ? Number(prev.m_money_positions_short_all) : NaN;
+    const prevMmNet =
+      Number.isFinite(prevMmLong) && Number.isFinite(prevMmShort) ? prevMmLong - prevMmShort : null;
+
+    const nets = rows
+      .map((r) => Number(r.m_money_positions_long_all) - Number(r.m_money_positions_short_all))
+      .filter((v) => Number.isFinite(v));
+
+    const percentile3y =
+      mmNet !== null && nets.length > 0
+        ? Math.round((nets.filter((n) => n <= mmNet).length / nets.length) * 100)
+        : null;
+
+    const swapLong = Number(cur.swap_positions_long_all);
+    const swapShort = Number(cur.swap__positions_short_all);
+    const swapDealersNet =
+      Number.isFinite(swapLong) && Number.isFinite(swapShort) ? swapLong - swapShort : null;
+
+    const openInterest = Number.isFinite(Number(cur.open_interest_all))
+      ? Number(cur.open_interest_all)
+      : null;
+
+    const nonRepLong = Number(cur.nonrept_positions_long_all);
+    const nonRepShort = Number(cur.nonrept_positions_short_all);
+    const nonReportableLongPct =
+      Number.isFinite(nonRepLong) && Number.isFinite(nonRepShort) && nonRepLong + nonRepShort > 0
+        ? Math.round((nonRepLong / (nonRepLong + nonRepShort)) * 100)
+        : null;
+
+    const data: LiveCftcGoldCot = {
+      status: 'LIVE',
+      source: 'CFTC Public Reporting API (Disaggregated COMEX Gold #088691)',
+      reportDate: typeof cur.report_date_as_yyyy_mm_dd === 'string' ? cur.report_date_as_yyyy_mm_dd.slice(0, 10) : null,
+      reportWeekLabel: cur.yyyy_report_week_ww ?? null,
+      managedMoneyLong: Number.isFinite(mmLong) ? mmLong : null,
+      managedMoneyShort: Number.isFinite(mmShort) ? mmShort : null,
+      managedMoneyNet: mmNet,
+      managedMoneyWowDelta: mmNet !== null && prevMmNet !== null ? mmNet - prevMmNet : null,
+      percentile3y,
+      weeksSampled: nets.length,
+      swapDealersNet,
+      openInterest,
+      nonReportableLongPct,
+      fetchedAtMs: Date.now(),
+    };
+    cftcCache = { data, fetchedAtMs: Date.now() };
+    return data;
+  } catch {
+    return {
+      status: 'UNAVAILABLE',
+      source: 'CFTC Public Reporting API (Unavailable)',
+      reportDate: null,
+      reportWeekLabel: null,
+      managedMoneyLong: null,
+      managedMoneyShort: null,
+      managedMoneyNet: null,
+      managedMoneyWowDelta: null,
+      percentile3y: null,
+      weeksSampled: 0,
+      swapDealersNet: null,
+      openInterest: null,
+      nonReportableLongPct: null,
+      fetchedAtMs: Date.now(),
+    };
+  }
+}
+
+// ============================================================================
+// 2. CORE HELPER CALCULATIONS (RR Worst Edge, Range P, Position Sizing, Session)
 // ============================================================================
 
 export function calculateWorstEdgeRr(
@@ -245,19 +494,18 @@ export function calculateWorstEdgeRr(
     const reward = worstEdge - tp;
     if (risk <= 0 || reward <= 0) return 0;
     return +(reward / risk).toFixed(2);
-  } else {
-    const worstEdge = Math.max(entryZone[0], entryZone[1]);
-    const risk = worstEdge - sl;
-    const reward = tp - worstEdge;
-    if (risk <= 0 || reward <= 0) return 0;
-    return +(reward / risk).toFixed(2);
   }
+  const worstEdge = Math.max(entryZone[0], entryZone[1]);
+  const risk = worstEdge - sl;
+  const reward = tp - worstEdge;
+  if (risk <= 0 || reward <= 0) return 0;
+  return +(reward / risk).toFixed(2);
 }
 
 export function calculateRangePositionP(price: number, rangeLow: number, rangeHigh: number): number {
   if (rangeHigh <= rangeLow) return 0.5;
   const p = (price - rangeLow) / (rangeHigh - rangeLow);
-  return +(Math.max(0, Math.min(1, p))).toFixed(2);
+  return +Math.max(0, Math.min(1, p)).toFixed(2);
 }
 
 export function classifyZoneGrade(confluentTypeCount: number): ZoneGrade {
@@ -270,332 +518,1016 @@ export function calculatePositionSize(
   accountBalanceUsd: number,
   riskPct: number,
   stopDistancePts: number,
-  contractMultiplier: number = 100 // 1 standard lot Gold = 100 oz ($10/pip per lot)
+  currentPrice: number,
+  contractMultiplier: number = 100
 ): { riskAmountUsd: number; lotSize: number; contractValueUsd: number } {
-  const riskAmountUsd = accountBalanceUsd * (riskPct / 100);
-  if (stopDistancePts <= 0) {
+  const riskAmountUsd = +(accountBalanceUsd * (riskPct / 100)).toFixed(2);
+  if (stopDistancePts <= 0 || currentPrice <= 0) {
     return { riskAmountUsd, lotSize: 0, contractValueUsd: 0 };
   }
-  // Risk = LotSize * StopDistancePts * 100
   const rawLotSize = riskAmountUsd / (stopDistancePts * contractMultiplier);
-  const lotSize = +(Math.max(0.01, Math.min(50, Math.floor(rawLotSize * 100) / 100))).toFixed(2);
-  const contractValueUsd = +(lotSize * 100 * 2700).toFixed(0);
-  return { riskAmountUsd, lotSize, contractValueUsd: +contractValueUsd };
+  const lotSize = +Math.max(0.01, Math.min(50, Math.floor(rawLotSize * 100) / 100)).toFixed(2);
+  const contractValueUsd = +(lotSize * contractMultiplier * currentPrice).toFixed(0);
+  return { riskAmountUsd, lotSize, contractValueUsd };
 }
 
-// ============================================================================
-// 2. 8-LAYER WHY ENGINE CALCULUS
-// ============================================================================
-
-export interface WhyInputVariables {
-  fedRateCutProb: number; // e.g. 78%
-  us10yRealYield: number; // e.g. 1.88%
-  dxyPrice: number; // e.g. 102.35
-  dxyChange24h: number; // e.g. -0.25%
-  dxyTrend: 'BULLISH' | 'BEARISH' | 'NEUTRAL';
-  cotManagedMoneyPercentile: number; // e.g. 84%
-  cotWeeklyNetChangeContracts: number; // e.g. +4,800
-  gldEtfFlowWeeklyTonnes: number; // e.g. +4.2 tonnes
-  centralBankNetBuyingTonnesMonthly: number; // e.g. +28.4 tonnes
-  retailLongPct: number; // e.g. 52%
-  zoneGrade: ZoneGrade;
-  htfTrendAligned: boolean;
-  hasTier1EventWithin30m: boolean;
-}
-
-export function evaluateWhyLayers(inputs: WhyInputVariables): {
-  longScore: number;
-  shortScore: number;
-  alignment: GoldAlignment;
-  layers: Record<string, WhyLayerScore>;
-  reasonsFor: string[];
-  reasonsAgainst: string[];
-  whatCouldGoWrong: string[];
-} {
-  const layers: Record<string, WhyLayerScore> = {};
-
-  // L1: Macro & Fed Path (Rate cuts up + Real yield down = Bullish Gold)
-  const l1Score = inputs.fedRateCutProb >= 65 && inputs.us10yRealYield <= 2.05 ? 1.8 : inputs.us10yRealYield > 2.2 ? -1.5 : 0.2;
-  layers.L1_Macro_Fed = {
-    name: '1. Macro & Fed Path',
-    category: 'MACRO',
-    score: l1Score,
-    weight: 25,
-    weightedScore: +(l1Score * 12.5).toFixed(1),
-    lean: l1Score > 0.5 ? 'BULLISH' : l1Score < -0.5 ? 'BEARISH' : 'NEUTRAL',
-    factLabel: 'REPORTED',
-    source: 'CME FedWatch & US Treasury Real Yield (FRED)',
-    asOf: '2026-10-25',
-    lag: 'Daily Market Close',
-    reasonSentenceHinglish: l1Score > 0
-      ? `Fed rate-cut probability (${inputs.fedRateCutProb}%) unchi hai aur 10Y real yield (${inputs.us10yRealYield}%) non-yielding gold ke liye supportive hai.`
-      : `Real yields unchi hain jo Gold holding cost badha kar upside cap karti hain.`
-  };
-
-  // L2: DXY & Yields (Inverse correlation)
-  const l2Score = inputs.dxyTrend === 'BEARISH' || inputs.dxyChange24h <= -0.2 ? 1.6 : inputs.dxyTrend === 'BULLISH' && inputs.dxyChange24h >= 0.3 ? -1.8 : -0.2;
-  layers.L2_Dxy_Yields = {
-    name: '2. DXY Dollar Index & Yields',
-    category: 'INTERMARKET',
-    score: l2Score,
-    weight: 20,
-    weightedScore: +(l2Score * 10).toFixed(1),
-    lean: l2Score > 0.5 ? 'BULLISH' : l2Score < -0.5 ? 'BEARISH' : 'NEUTRAL',
-    factLabel: 'REPORTED',
-    source: 'TradingView TVC:DXY & Treasury Spreads',
-    asOf: '2026-10-25',
-    lag: 'Realtime WebSocket',
-    reasonSentenceHinglish: l2Score > 0
-      ? `DXY ${inputs.dxyPrice} par resistance face kar raha hai (24h change ${inputs.dxyChange24h}%). Inverse correlation Gold longs ko tailwind de raha hai.`
-      : `Dollar index strong hai aur resistance break karne ki koshish kar raha hai; Gold par selling pressure.`
-  };
-
-  // L3: News & Events
-  const l3Score = inputs.hasTier1EventWithin30m ? -1.5 : 0.8;
-  layers.L3_News_Events = {
-    name: '3. News & Calendar Events',
-    category: 'CALENDAR',
-    score: l3Score,
-    weight: 10,
-    weightedScore: +(l3Score * 5).toFixed(1),
-    lean: l3Score > 0.3 ? 'BULLISH' : l3Score < -0.3 ? 'BEARISH' : 'NEUTRAL',
-    factLabel: 'REPORTED',
-    source: 'Economic Calendar & Geopolitical Radar',
-    asOf: '2026-10-25',
-    lag: 'Event Horizon',
-    reasonSentenceHinglish: inputs.hasTier1EventWithin30m
-      ? 'Agale 30 min me Tier-1 macroeconomic data scheduled hai. Strict no-trade window active.'
-      : 'Geopolitical safe-haven demand aur baseline fiscal deficit narrative continuous background support de rahe hain.'
-  };
-
-  // L4: COT (CFTC Managed Money)
-  const l4Score = inputs.cotManagedMoneyPercentile >= 85 ? -1.0 : inputs.cotManagedMoneyPercentile <= 35 ? 1.5 : 0.5;
-  layers.L4_COT_Positioning = {
-    name: '4. CFTC COT Positioning',
-    category: 'POSITIONING',
-    score: l4Score,
-    weight: 15,
-    weightedScore: +(l4Score * 7.5).toFixed(1),
-    lean: l4Score > 0.3 ? 'BULLISH' : l4Score < -0.3 ? 'BEARISH' : 'NEUTRAL',
-    factLabel: 'REPORTED',
-    source: 'CFTC Commitments of Traders (COT) Weekly',
-    asOf: '2026-10-20',
-    lag: '3-Day Lag (Released Friday)',
-    reasonSentenceHinglish: inputs.cotManagedMoneyPercentile >= 85
-      ? `Managed-money net long ${inputs.cotManagedMoneyPercentile}th percentile par crowded hai. Long liquidation risk dhyan me rakhna zaroori hai.`
-      : `COT positioning healthy hai; fresh institutional long accumulation ka scope hai.`
-  };
-
-  // L5: Institutions & Banks
-  const l5Score = inputs.gldEtfFlowWeeklyTonnes > 0 ? 1.4 : -0.8;
-  layers.L5_Institutions_Banks = {
-    name: '5. Institutions & ETF Holdings',
-    category: 'INSTITUTIONAL',
-    score: l5Score,
-    weight: 15,
-    weightedScore: +(l5Score * 7.5).toFixed(1),
-    lean: l5Score > 0.3 ? 'BULLISH' : 'BEARISH',
-    factLabel: 'REPORTED',
-    source: 'State Street GLD Daily / COMEX Vault Stocks',
-    asOf: '2026-10-24',
-    lag: 'T+1 Daily',
-    reasonSentenceHinglish: inputs.gldEtfFlowWeeklyTonnes > 0
-      ? `Western physical Gold ETFs me +${inputs.gldEtfFlowWeeklyTonnes} tonnes weekly addition hui. Physical demand institutional tier se active hai.`
-      : `Physical ETF redemptions minor supply pressure create kar rahi hain.`
-  };
-
-  // L6: Central Banks & Sovereign
-  const l6Score = inputs.centralBankNetBuyingTonnesMonthly >= 20 ? 1.9 : 0.5;
-  layers.L6_Central_Banks = {
-    name: '6. Central Banks & Countries',
-    category: 'SOVEREIGN',
-    score: l6Score,
-    weight: 15,
-    weightedScore: +(l6Score * 7.5).toFixed(1),
-    lean: 'BULLISH',
-    factLabel: 'REPORTED',
-    source: 'World Gold Council (WGC) / IMF IFS',
-    asOf: '2026-10-05',
-    lag: 'Monthly Lag (20 Days)',
-    reasonSentenceHinglish: `Central banks ne net +${inputs.centralBankNetBuyingTonnesMonthly} tonnes physical gold buy kiya (PBOC & RBI leading). Structural sovereign floor bana hua hai.`
-  };
-
-  // L7: Retail / Crowd Positioning
-  const l7Score = inputs.retailLongPct >= 75 ? -1.6 : inputs.retailLongPct <= 35 ? 1.6 : 0.0;
-  layers.L7_Retail_Crowd = {
-    name: '7. Retail Crowd Contrarian Sentiment',
-    category: 'CROWD',
-    score: l7Score,
-    weight: 10,
-    weightedScore: +(l7Score * 5).toFixed(1),
-    lean: l7Score > 0.5 ? 'BULLISH' : l7Score < -0.5 ? 'BEARISH' : 'NEUTRAL',
-    factLabel: 'ESTIMATED',
-    source: 'Broker Sentiment Aggregator / Retail Order Book',
-    asOf: '2026-10-25',
-    lag: 'Realtime Sentiment Feed',
-    reasonSentenceHinglish: inputs.retailLongPct >= 75
-      ? `Retail crowd ${inputs.retailLongPct}% long par extreme greedy hai (Contrarian Bearish Alert).`
-      : `Retail crowd positioning balanced hai (${inputs.retailLongPct}% long), zero extreme squeeze friction.`
-  };
-
-  // L8: Technical Location
-  const l8Score = inputs.zoneGrade === 'A' && inputs.htfTrendAligned ? 2.0 : inputs.zoneGrade === 'B' ? 1.0 : -1.0;
-  layers.L8_Technical_Location = {
-    name: '8. Technical Location & Confluence',
-    category: 'TECHNICAL',
-    score: l8Score,
-    weight: 30,
-    weightedScore: +(l8Score * 15).toFixed(1),
-    lean: l8Score > 0.5 ? 'BULLISH' : l8Score < -0.5 ? 'BEARISH' : 'NEUTRAL',
-    factLabel: 'DERIVED',
-    source: '4H/1H Multi-Confluence Engine & Closed Candles',
-    asOf: '2026-10-25',
-    lag: 'Realtime Closed Candles',
-    reasonSentenceHinglish: inputs.zoneGrade === 'A'
-      ? `Price Grade-A confluence zone par hai (≥ 3 overlapping technical factors) with HTF trend alignment.`
-      : `Price mid-range ya weak zone par hai; risk-reward ratio suboptimal.`
-  };
-
-  // Calculate LongScore vs ShortScore
-  let longRaw = 50;
-  let shortRaw = 50;
-
-  Object.values(layers).forEach((layer) => {
-    longRaw += (layer.score / 2) * (layer.weight / 1.5);
-    shortRaw -= (layer.score / 2) * (layer.weight / 1.5);
-  });
-
-  // Apply Hard Penalties
-  let penalties = 0;
-  if (!inputs.htfTrendAligned) penalties += 15;
-  if (inputs.hasTier1EventWithin30m) penalties += 15;
-  if (inputs.zoneGrade === 'NONE') penalties += 20;
-
-  const longScore = Math.max(0, Math.min(100, Math.round(longRaw - penalties)));
-  const shortScore = Math.max(0, Math.min(100, Math.round(shortRaw - (inputs.htfTrendAligned ? 15 : 0))));
-
-  let alignment: GoldAlignment;
-  if (longScore >= 70 && l1Score > 0 && l8Score > 0) {
-    alignment = 'ALL_ALIGNED';
-  } else if (Math.abs(longScore - shortScore) < 20 || (l2Score < 0 && l8Score > 0)) {
-    alignment = 'CONFLICT';
-  } else {
-    alignment = 'PARTIAL';
+export function detectGoldTradingSession(nowMs: number = Date.now()): MasterGoldEntryOutput['session'] {
+  const d = new Date(nowMs);
+  const day = d.getUTCDay();
+  const hour = d.getUTCHours();
+  // Spot Gold closed roughly Friday 22:00 UTC -> Sunday 22:00 UTC
+  if (day === 6 || (day === 5 && hour >= 22) || (day === 0 && hour < 22)) {
+    return 'WEEKEND_CLOSED';
   }
-
-  const reasonsFor: string[] = [
-    `1. Macro & Fed: Real yield ${inputs.us10yRealYield}% supportive hai aur rate cut probability ${inputs.fedRateCutProb}% high hai.`,
-    `2. DXY Status: DXY ${inputs.dxyPrice} par resistance face kar raha hai, dollar weakness gold support karti hai.`,
-    `3. Sovereign Floor: Central banks lagatar 11 mahine se physical gold buy kar rahe hain (+${inputs.centralBankNetBuyingTonnesMonthly}t monthly).`,
-    `4. Physical Demand: GLD ETF vaults me +${inputs.gldEtfFlowWeeklyTonnes} tonnes weekly inflow confirmed.`
-  ];
-
-  const reasonsAgainst: string[] = [
-    `1. COT Crowding: Managed money net long ${inputs.cotManagedMoneyPercentile}th percentile par hai (Late-trend profit booking risk).`,
-    `2. Tier-1 Event Risk: Hot inflation ya hawkish Fed remarks aane par sudden 30-50 pt gold shakeout ho sakta hai.`
-  ];
-
-  const whatCouldGoWrong: string[] = [
-    'US 10Y Real Yield 2.15% ke upar sustain kare to non-yielding asset unwind shuru ho sakta hai.',
-    'DXY 104 resistance todkar rally kare to Gold me 1:2 RR stop trigger ho jayega.',
-    'Hedge funds CFTC futures par sudden de-risking shuru karein to long liquidity cascade ban sakti hai.'
-  ];
-
-  return {
-    longScore,
-    shortScore,
-    alignment,
-    layers,
-    reasonsFor,
-    reasonsAgainst,
-    whatCouldGoWrong
-  };
+  if (hour >= 12 && hour < 16) return 'OVERLAP';
+  if (hour >= 7 && hour < 12) return 'LONDON_OPEN';
+  if (hour >= 16 && hour < 21) return 'NY_OPEN';
+  return 'ASIAN_CHOP';
 }
 
 // ============================================================================
-// 3. DXY CROSS-CHECK CALCULUS
+// 3. DXY CROSS-CHECK (DYNAMIC LIVE BASKET LEVELS)
 // ============================================================================
 
 export function evaluateDxyCrossCheck(
   goldDirection: GoldDirection,
-  dxyPrice: number,
+  dxyPrice: number | null,
   dxyTrend: 'BULLISH' | 'BEARISH' | 'NEUTRAL',
-  usRealYield: number
+  usRealYield: number | null,
+  options?: {
+    dxyChange24hPct?: number | null;
+    dxy5dChangePct?: number | null;
+    dxyMa10?: number | null;
+    dxySource?: string;
+  }
 ): DxyCrossCheck {
-  const dxyResistance = 104.20;
-  const dxySupport = 101.80;
+  const dxyChg = options?.dxyChange24hPct ?? null;
+  const dxy5d = options?.dxy5dChangePct ?? null;
+  const dxyMa10 = options?.dxyMa10 ?? null;
+  const dxySource = options?.dxySource ?? 'Frankfurter ICE DXY FX Basket';
 
-  const downsideRoomAtr = +((dxyPrice - dxySupport) / 0.55).toFixed(1);
-  const upsideRoomAtr = +((dxyResistance - dxyPrice) / 0.55).toFixed(1);
+  // Anchor dynamic support/resistance around 10D MA or spot rather than static constants
+  const anchor = dxyMa10 ?? dxyPrice ?? 100;
+  const dxyResistance = +(anchor * 1.0085).toFixed(2);
+  const dxyPivot = +anchor.toFixed(2);
+  const dxySupport = +(anchor * 0.9915).toFixed(2);
 
-  let alignmentWithGold: DxyAlignment;
+  const downsideRoomAtr =
+    dxyPrice !== null ? +Math.max(0, (dxyPrice - dxySupport) / Math.max(0.25, anchor * 0.0045)).toFixed(1) : null;
+  const upsideRoomAtr =
+    dxyPrice !== null ? +Math.max(0, (dxyResistance - dxyPrice) / Math.max(0.25, anchor * 0.0045)).toFixed(1) : null;
+
+  const highYield = usRealYield !== null && usRealYield >= 4.4;
+  let alignmentWithGold: DxyAlignment = 'ALIGNED';
+
   if (goldDirection === 'LONG') {
-    if (dxyTrend === 'BULLISH' && usRealYield >= 2.0) {
-      alignmentWithGold = 'CONFLICT'; // Macro headwind: DXY rallying + high real yields
-    } else if (dxyTrend === 'BULLISH' && usRealYield < 2.0) {
-      alignmentWithGold = 'ANOMALY'; // Regime anomaly: Gold Long + DXY Bullish (safe haven bid)
-    } else if (dxyTrend === 'BEARISH' || dxyPrice >= dxyResistance - 0.20) {
-      alignmentWithGold = 'ALIGNED';
-    } else {
-      alignmentWithGold = 'ALIGNED';
-    }
+    if (dxyTrend === 'BULLISH' && highYield) alignmentWithGold = 'CONFLICT';
+    else if (dxyTrend === 'BULLISH') alignmentWithGold = 'ANOMALY';
+    else alignmentWithGold = 'ALIGNED';
   } else if (goldDirection === 'SHORT') {
-    if (dxyTrend === 'BULLISH' || dxyPrice <= dxySupport + 0.20) {
-      alignmentWithGold = 'ALIGNED';
-    } else if (dxyTrend === 'BEARISH') {
-      alignmentWithGold = 'CONFLICT';
-    } else {
-      alignmentWithGold = 'ALIGNED';
-    }
-  } else {
-    // WAIT check for regime anomaly
-    if (dxyTrend === 'BULLISH' && usRealYield < 1.95) {
-      alignmentWithGold = 'ANOMALY';
-    } else {
-      alignmentWithGold = 'ALIGNED';
-    }
+    if (dxyTrend === 'BEARISH') alignmentWithGold = 'CONFLICT';
+    else alignmentWithGold = 'ALIGNED';
+  } else if (dxyTrend === 'BULLISH' && !highYield) {
+    alignmentWithGold = 'ANOMALY';
   }
 
   const triggersDown = [
-    'US Core PCE inflation prints softer than 0.2% MoM consensus',
-    'ECB or Bank of Japan hawkish policy shift strengthening EUR/JPY against USD',
-    'US Initial Jobless Claims spike above 245k indicating labor softening'
+    `DXY break below dynamic 10D MA (${dxyPivot}) & 21D support (${dxySupport})`,
+    'US inflation/jobs data softer than consensus pulling Treasury yields lower',
+    'EUR/USD & USD/JPY reversal strengthening non-USD basket currencies',
   ];
-
   const triggersUp = [
-    'Hot US CPI or PPI surprise forcing Fed rate cut expectations to reprice lower',
-    'Geopolitical flare-up triggering global flight to US Dollar cash liquidity',
-    'European economic data weakness dragging EURUSD below 1.0750 support'
+    `DXY breakout above dynamic ceiling (${dxyResistance}) on 4H candle close`,
+    'Hot US CPI/NFP or hawkish Fed tone pushing Treasury yields higher',
+    'Risk-off liquidity scramble driving defensive USD inflows',
   ];
 
-  const dxyCanGoDownHinglish = `DXY ke paas ${downsideRoomAtr} ATR downside room hai 101.80 support zone tak. Weak US data aane par DXY dump Gold rally ko fuel karega.`;
-  const dxyCanGoUpHinglish = `DXY 104.20 resistance tak ${upsideRoomAtr} ATR upside room rakhta hai. Dollar breakout hone par Gold long idea invalidate ho jayega.`;
+  const dxyLabel = dxyPrice !== null ? dxyPrice.toFixed(2) : '—';
+  const chgLabel = dxyChg !== null ? `${dxyChg >= 0 ? '+' : ''}${dxyChg.toFixed(2)}%` : '—';
+
+  const dxyCanGoDownHinglish =
+    dxyPrice !== null
+      ? `DXY abhi ${dxyLabel} (${chgLabel} 1D) par hai; neeche support ${dxySupport} tak ~${downsideRoomAtr ?? '—'} ATR room hai. Dollar kamzor hone se Gold buying ko mazboot tailwind milta hai.`
+      : 'DXY live feed abhi unavailable hai — live basket sync hone dein.';
+
+  const dxyCanGoUpHinglish =
+    dxyPrice !== null
+      ? `DXY upar resistance ${dxyResistance} tak ~${upsideRoomAtr ?? '—'} ATR room rakhta hai. Agar DXY ${dxyResistance} ke upar 4H close de, to Gold Long thesis invalidate ho sakta hai.`
+      : 'DXY upside invalidation threshold live feed load hone par calculate hoga.';
 
   return {
     dxyTrend,
     dxyPrice,
+    dxyChange24hPct: dxyChg,
+    dxy5dChangePct: dxy5d,
+    dxyMa10,
+    dxySource,
     dxyKeyLevels: [
-      { level: 104.20, type: 'HTF Daily Supply Resistance' },
-      { level: 102.85, type: '4H Pivot Equilibrium' },
-      { level: 101.80, type: 'Major Daily Demand Floor' }
+      { level: dxyResistance, type: 'Dynamic 10D Basket Upper Ceiling' },
+      { level: dxyPivot, type: '10-Day FX Basket Moving Pivot' },
+      { level: dxySupport, type: 'Dynamic 10D Basket Demand Floor' },
     ],
     downsideRoomAtr,
     upsideRoomAtr,
     triggersDown,
     triggersUp,
     alignmentWithGold,
-    invalidationDxyLevel: 104.25,
+    invalidationDxyLevel: dxyResistance,
     correlations: {
-      xauDxy30d: -0.82,
-      xauRealYield30d: -0.76
+      xauDxy30d: null, // Reported honestly as null unless 30D aligned daily DXY series computed
+      xauRealYield30d: null,
     },
     dxyCanGoDownHinglish,
-    dxyCanGoUpHinglish
+    dxyCanGoUpHinglish,
   };
 }
 
 // ============================================================================
-// 4. MASTER GOLD ENTRY GENERATOR (G1, G2, G3 WITH EXACT REASONS)
+// 4. LIFECYCLE GUARD (ANTI-FLIP & STOP COOLDOWN)
+// ============================================================================
+
+export function validateGoldLifecycleTransition(
+  currentVerdict: 'LONG' | 'SHORT' | 'WAIT' | 'ARMED_LONG' | 'ARMED_SHORT',
+  newCandidateVerdict: 'LONG' | 'SHORT' | 'WAIT' | 'ARMED_LONG' | 'ARMED_SHORT',
+  candlesSinceStopHit?: number
+): {
+  allowed: boolean;
+  verdict: 'LONG' | 'SHORT' | 'WAIT' | 'ARMED_LONG' | 'ARMED_SHORT';
+  reason: string;
+} {
+  if (candlesSinceStopHit !== undefined && candlesSinceStopHit < 4) {
+    return {
+      allowed: false,
+      verdict: 'WAIT',
+      reason: `STOP_HIT_COOLDOWN: Only ${candlesSinceStopHit}/4 candles elapsed since stop-loss. Cooldown active.`,
+    };
+  }
+  if (
+    (currentVerdict === 'LONG' && newCandidateVerdict === 'SHORT') ||
+    (currentVerdict === 'SHORT' && newCandidateVerdict === 'LONG')
+  ) {
+    return {
+      allowed: false,
+      verdict: 'WAIT',
+      reason:
+        'DIRECT_FLIP_FORBIDDEN: Must transition through WAIT and establish fresh closed-candle zone confirmation.',
+    };
+  }
+  return { allowed: true, verdict: newCandidateVerdict, reason: 'VALID_TRANSITION' };
+}
+
+// ============================================================================
+// 5. LIVE INSTITUTIONAL GOLD REASON + 50–100 PT MODE ENGINE
+// ============================================================================
+
+export interface LiveGoldEngineInput {
+  bundle: MultiTimeframeBundle;
+  smc: SmcMultiTimeframeReport;
+  flow: OrderFlowReport;
+  masterDecision: MasterDecisionPacket;
+  cftcCot: LiveCftcGoldCot;
+  newsDigest: LiveNewsDigestSummary | null;
+  tradingMode: GoldTradingMode;
+  accountBalanceUsd: number;
+  riskPct: number;
+  hasManualBlackout?: boolean;
+  walkForwardReport?: BacktestReport | null;
+}
+
+function round2(n: number): number {
+  return Number(n.toFixed(2));
+}
+
+function pickNearestBarrierPrice(
+  zones: InstitutionalZone[],
+  fromPrice: number,
+  direction: 'LONG' | 'SHORT'
+): number | null {
+  const candidates = zones
+    .filter((z) => z.status === 'UNTESTED' && z.mitigationPct < 45 && z.strength >= 52)
+    .filter((z) => (direction === 'LONG' ? z.lower > fromPrice : z.upper < fromPrice))
+    .sort((a, b) =>
+      direction === 'LONG' ? a.lower - b.lower : b.upper - a.upper
+    );
+  if (candidates.length === 0) return null;
+  return direction === 'LONG' ? candidates[0].lower : candidates[0].upper;
+}
+
+export function buildLiveGoldReasonOutput(input: LiveGoldEngineInput): MasterGoldEntryOutput {
+  const {
+    bundle,
+    smc,
+    masterDecision,
+    cftcCot,
+    newsDigest,
+    tradingMode,
+    accountBalanceUsd,
+    riskPct,
+    hasManualBlackout,
+    walkForwardReport,
+  } = input;
+
+  const execTf = bundle.activeTimeframe;
+  const macro = bundle.macro;
+  const d1 = bundle.candlesByTf['1D'];
+  const h4 = bundle.candlesByTf['4H'];
+  const h1 = bundle.candlesByTf['1H'];
+  const m15 = bundle.candlesByTf['15M'];
+
+  const fallbackCandleClose =
+    m15?.candles[m15.candles.length - 1]?.close ??
+    h1?.candles[h1.candles.length - 1]?.close ??
+    h4?.candles[h4.candles.length - 1]?.close ??
+    0;
+  const currentPrice = round2(bundle.quote.price ?? fallbackCandleClose);
+
+  const atr15m =
+    m15?.atr14 ?? (m15 ? computeAtr14(m15.closedCandles) : null) ?? round2(currentPrice * 0.0022);
+  const atr1h =
+    h1?.atr14 ?? (h1 ? computeAtr14(h1.closedCandles) : null) ?? round2(currentPrice * 0.0045);
+  const atr4h =
+    h4?.atr14 ?? (h4 ? computeAtr14(h4.closedCandles) : null) ?? round2(atr1h * 1.9);
+
+  // Real 14-day ADR from Daily candles
+  const d1Closed = (d1?.closedCandles ?? []).slice(-14);
+  const adr14Pts =
+    d1Closed.length >= 3
+      ? round2(d1Closed.reduce((s, c) => s + (c.high - c.low), 0) / d1Closed.length)
+      : null;
+  const latestDailyBar = d1?.candles[d1.candles.length - 1] ?? null;
+  const todayHigh = latestDailyBar ? round2(latestDailyBar.high) : null;
+  const todayLow = latestDailyBar ? round2(latestDailyBar.low) : null;
+  const todayRangePts =
+    todayHigh !== null && todayLow !== null ? round2(todayHigh - todayLow) : null;
+  const remainingRoomPts =
+    adr14Pts !== null && todayRangePts !== null ? round2(Math.max(0, adr14Pts - todayRangePts)) : null;
+
+  const execSmc = smc.byTimeframe[execTf] ?? smc.byTimeframe['1H'];
+  const rangeLow = round2(execSmc?.premiumDiscount?.rangeLow ?? currentPrice - atr1h * 2.5);
+  const rangeHigh = round2(execSmc?.premiumDiscount?.rangeHigh ?? currentPrice + atr1h * 2.5);
+  const rangePositionP = execSmc?.premiumDiscount?.positionRatioP ?? calculateRangePositionP(currentPrice, rangeLow, rangeHigh);
+  const isMidRange =
+    !masterDecision.plan.locationValid && rangePositionP > 0.43 && rangePositionP < 0.57;
+
+  const session = detectGoldTradingSession(bundle.fetchedAtMs);
+  const calendarWindow = getScheduledUtcMacroWindowStatus(bundle.fetchedAtMs);
+  const blackoutActive = Boolean(hasManualBlackout || calendarWindow.blackoutActive);
+
+  // Map Master Arbiter verdict cleanly
+  let masterVerdict: MasterGoldEntryOutput['masterVerdict'] = 'WAIT';
+  if (blackoutActive) {
+    masterVerdict = 'WAIT';
+  } else if (masterDecision.armedState === 'LONG') {
+    masterVerdict = 'LONG';
+  } else if (masterDecision.armedState === 'SHORT') {
+    masterVerdict = 'SHORT';
+  } else if (masterDecision.armedState === 'ARMED-LONG') {
+    masterVerdict = 'ARMED_LONG';
+  } else if (masterDecision.armedState === 'ARMED-SHORT') {
+    masterVerdict = 'ARMED_SHORT';
+  }
+
+  const direction: GoldDirection =
+    masterVerdict === 'LONG' || masterVerdict === 'ARMED_LONG'
+      ? 'LONG'
+      : masterVerdict === 'SHORT' || masterVerdict === 'ARMED_SHORT'
+        ? 'SHORT'
+        : 'WAIT';
+
+  const setupFamily: GoldEntrySetupFamily =
+    masterDecision.plan.locationType === 'L3_SWEEP_RECLAIM'
+      ? 'G1_SWEEP_REVERSAL'
+      : masterDecision.plan.locationType === 'L2_BREAKOUT_RETEST'
+        ? 'G3_BREAKOUT_RETEST'
+        : 'G2_PULLBACK_CONTINUATION';
+
+  const activeZone =
+    direction === 'SHORT' ? smc.nearestValidSupply : smc.nearestValidDemand ?? smc.nearestValidSupply;
+
+  const zoneGrade: ZoneGrade = activeZone
+    ? activeZone.strength >= 68
+      ? 'A'
+      : activeZone.strength >= 48
+        ? 'B'
+        : 'NONE'
+    : 'NONE';
+
+  // DXY Trend + Cross Check from live Frankfurter FX basket
+  const dxyChg = macro.dxyChangePct ?? null;
+  const dxyMa10 = macro.dxyMa10 ?? null;
+  const dxyTrend: 'BULLISH' | 'BEARISH' | 'NEUTRAL' =
+    dxyChg !== null && (dxyChg >= 0.18 || (macro.dxyPrice !== null && dxyMa10 !== null && macro.dxyPrice > dxyMa10 * 1.003))
+      ? 'BULLISH'
+      : dxyChg !== null && (dxyChg <= -0.18 || (macro.dxyPrice !== null && dxyMa10 !== null && macro.dxyPrice < dxyMa10 * 0.997))
+        ? 'BEARISH'
+        : 'NEUTRAL';
+
+  const yieldVal = macro.us10yYield ?? macro.usTreasuryAvgRatePct ?? null;
+  const dxyCheck = evaluateDxyCrossCheck(direction, macro.dxyPrice, dxyTrend, yieldVal, {
+    dxyChange24hPct: macro.dxyChangePct,
+    dxy5dChangePct: macro.dxy5dChangePct,
+    dxyMa10: macro.dxyMa10,
+    dxySource: macro.dxyMeta.source,
+  });
+
+  // Live Today IST Date
+  const todayDateStr = new Date(bundle.fetchedAtMs).toISOString().slice(0, 10);
+
+  // Build Honest Real 8-Layer Why Breakdown
+  const newsItems = newsDigest?.headlines ?? [];
+  const bullNews = newsItems.filter((n) => n.sentimentHint === 'BULLISH').length;
+  const bearNews = newsItems.filter((n) => n.sentimentHint === 'BEARISH').length;
+
+  const l1Score =
+    yieldVal === null
+      ? 0
+      : yieldVal >= 4.45
+        ? -1.2
+        : yieldVal <= 3.85
+          ? 1.4
+          : 0.4;
+  const l2Score =
+    dxyTrend === 'BEARISH' ? 1.6 : dxyTrend === 'BULLISH' ? -1.5 : 0;
+  const l3Score = blackoutActive
+    ? -1.8
+    : newsItems.length === 0
+      ? 0
+      : bullNews > bearNews
+        ? 1.1
+        : bearNews > bullNews
+          ? -1.1
+          : 0.2;
+  const cotPct = cftcCot.percentile3y;
+  const l4Score =
+    cotPct === null ? 0 : cotPct >= 85 ? -0.9 : cotPct <= 35 ? 1.3 : 0.4;
+  const l5Score = 0; // SPDR GLD / COMEX vault daily feed unavailable in unauth browser -> 0 weight
+  const ratio = macro.goldSilverRatio ?? null;
+  const l6Score = ratio !== null && ratio >= 80 ? 0.9 : ratio !== null ? 0.3 : 0;
+  const retailPct = cftcCot.nonReportableLongPct;
+  const l7Score =
+    retailPct === null ? 0 : retailPct >= 75 ? -1.1 : retailPct <= 35 ? 1.2 : 0.1;
+  const l8Score =
+    masterDecision.verdict === 'LONG' || masterVerdict === 'ARMED_LONG'
+      ? 1.8
+      : masterDecision.verdict === 'SHORT' || masterVerdict === 'ARMED_SHORT'
+        ? -1.8
+        : 0;
+
+  const layers: Record<string, WhyLayerScore> = {
+    L1_Macro_Fed: {
+      name: '1. US Yields & Equity Regime',
+      category: 'MACRO',
+      score: l1Score,
+      weight: yieldVal !== null ? 20 : 0,
+      weightedScore: +(l1Score * (yieldVal !== null ? 10 : 0)).toFixed(1),
+      lean: l1Score > 0.3 ? 'BULLISH' : l1Score < -0.3 ? 'BEARISH' : 'NEUTRAL',
+      factLabel: yieldVal !== null ? 'REPORTED' : 'UNAVAILABLE',
+      source: macro.us10yMeta.source || 'US Treasury FiscalData / Yahoo',
+      asOf: todayDateStr,
+      lag: 'Live / Daily Treasury',
+      reasonSentenceHinglish:
+        yieldVal !== null
+          ? `US Yield/Rate ${yieldVal.toFixed(2)}%${macro.sp500Price ? ` • S&P500 ${macro.sp500Price.toFixed(0)} (${(macro.sp500ChangePct ?? 0) >= 0 ? '+' : ''}${macro.sp500ChangePct ?? 0}%)` : ''}.`
+          : 'Live US 10Y Treasury yield feed abhi connect ho raha hai (0 weight applied).',
+    },
+    L2_Dxy_Yields: {
+      name: '2. ICE DXY Basket (Inverse Driver)',
+      category: 'INTERMARKET',
+      score: l2Score,
+      weight: macro.dxyPrice !== null ? 25 : 0,
+      weightedScore: +(l2Score * (macro.dxyPrice !== null ? 12.5 : 0)).toFixed(1),
+      lean: l2Score > 0.3 ? 'BULLISH' : l2Score < -0.3 ? 'BEARISH' : 'NEUTRAL',
+      factLabel: macro.dxyPrice !== null ? 'DERIVED' : 'UNAVAILABLE',
+      source: macro.dxyMeta.source,
+      asOf: todayDateStr,
+      lag: 'Daily FX Basket + MA10',
+      reasonSentenceHinglish: masterDecision.intermarket.hinglishSummary,
+    },
+    L3_News_Events: {
+      name: '3. Live Gold News & Blackout Check',
+      category: 'CALENDAR',
+      score: l3Score,
+      weight: newsItems.length > 0 || blackoutActive ? 15 : 0,
+      weightedScore: +(l3Score * 7.5).toFixed(1),
+      lean: l3Score > 0.3 ? 'BULLISH' : l3Score < -0.3 ? 'BEARISH' : 'NEUTRAL',
+      factLabel: newsItems.length > 0 ? 'REPORTED' : 'UNAVAILABLE',
+      source: newsDigest?.source ?? 'FXStreet / MarketWatch / Investing RSS',
+      asOf: todayDateStr,
+      lag: 'Live Headlines Wire',
+      reasonSentenceHinglish: blackoutActive
+        ? `BLACKOUT ACTIVE: ${calendarWindow.windowLabel ?? 'Manual Tier-1 Window'} — naye entries blocked.`
+        : newsItems.length > 0
+          ? `${newsItems.length} live macro headlines active (Bullish: ${bullNews}, Bearish: ${bearNews}). Top: "${newsItems[0].title}".`
+          : 'Live RSS headlines fetch pending (news bias excluded from weight).',
+    },
+    L4_COT_Positioning: {
+      name: '4. CFTC Gold Managed Money COT',
+      category: 'POSITIONING',
+      score: l4Score,
+      weight: cftcCot.status === 'LIVE' ? 15 : 0,
+      weightedScore: +(l4Score * (cftcCot.status === 'LIVE' ? 7.5 : 0)).toFixed(1),
+      lean: l4Score > 0.3 ? 'BULLISH' : l4Score < -0.3 ? 'BEARISH' : 'NEUTRAL',
+      factLabel: cftcCot.status === 'LIVE' ? 'REPORTED' : 'UNAVAILABLE',
+      source: cftcCot.source,
+      asOf: cftcCot.reportDate ?? '—',
+      lag: 'Weekly CFTC Filing (Tuesday Cutoff)',
+      reasonSentenceHinglish:
+        cftcCot.status === 'LIVE' && cftcCot.managedMoneyNet !== null
+          ? `Managed Money Net Long ${cftcCot.managedMoneyNet.toLocaleString()} contracts (WoW ${cftcCot.managedMoneyWowDelta !== null ? `${cftcCot.managedMoneyWowDelta >= 0 ? '+' : ''}${cftcCot.managedMoneyWowDelta.toLocaleString()}` : '—'}) — ${cftcCot.weeksSampled}W me ${cftcCot.percentile3y}th percentile par hai.`
+          : 'Official CFTC COMEX Gold COT feed unavailable (0 weight applied).',
+    },
+    L5_Institutions_Banks: {
+      name: '5. SPDR GLD / COMEX Vaults',
+      category: 'INSTITUTIONAL',
+      score: l5Score,
+      weight: 0,
+      weightedScore: 0,
+      lean: 'NEUTRAL',
+      factLabel: 'UNAVAILABLE',
+      source: 'SPDR Gold Shares / CME (No public browser CORS feed)',
+      asOf: '—',
+      lag: 'Manual Verification Needed',
+      reasonSentenceHinglish:
+        'Live SPDR GLD tonnes / COMEX vault public JSON browser se unauthenticated fetch ke liye uplabdh nahi hai — zero fake numbers show kiye gaye hain (weight 0).',
+    },
+    L6_Central_Banks: {
+      name: '6. Global FX, Gold/Silver & MCX Parity',
+      category: 'GLOBAL_WORLD',
+      score: l6Score,
+      weight: macro.usdInr !== null || ratio !== null ? 10 : 0,
+      weightedScore: +(l6Score * 5).toFixed(1),
+      lean: l6Score > 0.3 ? 'BULLISH' : 'NEUTRAL',
+      factLabel: 'DERIVED',
+      source: 'Gold-API + Frankfurter Global FX',
+      asOf: todayDateStr,
+      lag: 'Realtime / Daily FX',
+      reasonSentenceHinglish:
+        masterDecision.globalWorld?.hinglishSummary ??
+        `Gold/Silver Ratio ${ratio ?? '—'}x | USD/INR ${macro.usdInr ?? '—'}`,
+    },
+    L7_Retail_Crowd: {
+      name: '7. CFTC Non-Reportable Retail Split',
+      category: 'CROWD',
+      score: l7Score,
+      weight: retailPct !== null ? 10 : 0,
+      weightedScore: +(l7Score * (retailPct !== null ? 5 : 0)).toFixed(1),
+      lean: l7Score > 0.3 ? 'BULLISH' : l7Score < -0.3 ? 'BEARISH' : 'NEUTRAL',
+      factLabel: retailPct !== null ? 'REPORTED' : 'UNAVAILABLE',
+      source: 'CFTC Non-Reportable Speculators (#088691)',
+      asOf: cftcCot.reportDate ?? '—',
+      lag: 'Weekly CFTC Filing',
+      reasonSentenceHinglish:
+        retailPct !== null
+          ? `Small non-reportable speculators ${retailPct}% Long / ${100 - retailPct}% Short hain.${retailPct >= 75 ? ' Crowded retail long par flush risk dhyan rakhein.' : ' Positioning balanced range me hai.'}`
+          : 'CFTC Non-Reportable sentiment data unavailable (weight 0).',
+    },
+    L8_Technical_Location: {
+      name: `8. ${execTf} Location, SMC & Trigger`,
+      category: 'TECHNICAL',
+      score: l8Score,
+      weight: 30,
+      weightedScore: +(l8Score * 15).toFixed(1),
+      lean: l8Score > 0.3 ? 'BULLISH' : l8Score < -0.3 ? 'BEARISH' : 'NEUTRAL',
+      factLabel: 'DERIVED',
+      source: `${bundle.quote.meta.source} + Multi-TF SMC`,
+      asOf: new Date(bundle.fetchedAtMs).toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata' }) + ' IST',
+      lag: bundle.quote.meta.status,
+      reasonSentenceHinglish:
+        masterDecision.plan.logicBreakdown?.locationReason ??
+        masterDecision.plan.detailedReasoning,
+    },
+  };
+
+  // Build Mode-Adjusted Structural Execution Plan (for ACTIVE LONG/SHORT or ARMED STANDBY preview)
+  let plan: GoldTradePlan | null = null;
+  if (direction !== 'WAIT') {
+    const isLong = direction === 'LONG';
+    const basePlan = masterDecision.plan;
+    const rawZoneLow = basePlan.entryZone.low ?? round2(currentPrice - atr15m * 0.45);
+    const rawZoneHigh = basePlan.entryZone.high ?? round2(currentPrice + atr15m * 0.45);
+    const orderedLow = Math.min(rawZoneLow, rawZoneHigh);
+    const orderedHigh = Math.max(rawZoneLow, rawZoneHigh);
+
+    const e1Low = round2(isLong ? Math.max(orderedLow, orderedHigh - (orderedHigh - orderedLow) * 0.45) : orderedLow);
+    const e1High = round2(isLong ? orderedHigh : Math.min(orderedHigh, orderedLow + (orderedHigh - orderedLow) * 0.45));
+    const e2Low = round2(orderedLow);
+    const e2High = round2(isLong ? e1Low : orderedHigh);
+
+    const worstEdge = isLong ? e1High : e1Low;
+    const avgEntry = round2((e1Low + e1High + e2Low + e2High) / 4);
+
+    // Structural Stop Loss (capped within 3x execution ATR and >= 10 pts minimum structural noise floor)
+    const fallbackSl = isLong
+      ? round2(orderedLow - Math.max(atr15m * 1.15, 11))
+      : round2(orderedHigh + Math.max(atr15m * 1.15, 11));
+    let slPrice = basePlan.stopLoss ?? fallbackSl;
+    const rawSlDist = Math.abs(worstEdge - slPrice);
+    const minSl = tradingMode === 'SWING_50_100' ? Math.max(14, atr1h * 0.85) : Math.max(10, atr15m * 1.1);
+    const maxSl = tradingMode === 'SWING_50_100' ? Math.min(38, atr1h * 2.6) : Math.min(28, Math.max(atr15m * 3.0, 22));
+    if (rawSlDist < minSl) {
+      slPrice = round2(isLong ? worstEdge - minSl : worstEdge + minSl);
+    } else if (rawSlDist > maxSl) {
+      slPrice = round2(isLong ? worstEdge - maxSl : worstEdge + maxSl);
+    }
+    const slDistPts = round2(Math.abs(worstEdge - slPrice));
+    const slDistAtr = round2(slDistPts / Math.max(1, atr15m));
+
+    // Check opposing structural HTF barrier so targets stay grounded in chart reality
+    const opposingZones = (['1D', '4H', '1H', '15M'] as DeeeprTimeframe[])
+      .flatMap((tf) => smc.byTimeframe[tf]?.zones ?? [])
+      .filter((z) => z.bias === (isLong ? 'BEARISH' : 'BULLISH'));
+    const nearestHtBarrier = pickNearestBarrierPrice(opposingZones, worstEdge, direction);
+
+    // Mode target horizons bounded by actual R:R (>= 1.5R / >= 2.1R / >= 3.0R) & ADR
+    const dailyAdrGuide = adr14Pts ?? 68;
+    const targetSpanTp1 =
+      tradingMode === 'SWING_50_100' ? Math.max(slDistPts * 1.5, 32) : Math.max(slDistPts * 1.45, Math.min(35, dailyAdrGuide * 0.45));
+    const targetSpanTp2 =
+      tradingMode === 'SWING_50_100' ? Math.max(slDistPts * 2.5, 58) : Math.max(slDistPts * 2.25, Math.min(70, Math.max(50, dailyAdrGuide * 0.82)));
+    const targetSpanTp3 =
+      tradingMode === 'SWING_50_100' ? Math.max(slDistPts * 3.8, 92) : Math.max(slDistPts * 3.25, Math.min(82, Math.max(70, dailyAdrGuide * 1.05)));
+
+    let tp1Price = round2(isLong ? worstEdge + targetSpanTp1 : worstEdge - targetSpanTp1);
+    let tp2Price = round2(isLong ? worstEdge + targetSpanTp2 : worstEdge - targetSpanTp2);
+    let tp3Price = round2(isLong ? worstEdge + targetSpanTp3 : worstEdge - targetSpanTp3);
+
+    // Pull TP back slightly ahead of HTF barrier only if the barrier leaves >= 2.0R at TP2
+    if (nearestHtBarrier !== null) {
+      const distToBarrier = Math.abs(nearestHtBarrier - worstEdge);
+      const buffer = Math.min(6, atr15m * 0.35);
+      if (distToBarrier >= slDistPts * 2.0 && distToBarrier < targetSpanTp3) {
+        tp3Price = round2(isLong ? nearestHtBarrier - buffer : nearestHtBarrier + buffer);
+      }
+      if (basePlan.tp1 && Math.abs(basePlan.tp1 - worstEdge) >= slDistPts * 1.2) {
+        tp1Price = round2(basePlan.tp1);
+      }
+    }
+
+    const entryZoneTuple: [number, number] = [orderedLow, orderedHigh];
+    const rrTp1 = calculateWorstEdgeRr(direction, entryZoneTuple, slPrice, tp1Price);
+    const rrTp2 = calculateWorstEdgeRr(direction, entryZoneTuple, slPrice, tp2Price);
+    const rrTp3 = calculateWorstEdgeRr(direction, entryZoneTuple, slPrice, tp3Price);
+    const posSize = calculatePositionSize(accountBalanceUsd, riskPct, slDistPts, currentPrice);
+
+    plan = {
+      isStandbyArmedOnly: masterVerdict === 'ARMED_LONG' || masterVerdict === 'ARMED_SHORT',
+      validTillIST: `Next ${execTf} Closed Candle / Session Rollover`,
+      entries: [
+        {
+          id: 'E1',
+          priceLow: e1Low,
+          priceHigh: e1High,
+          weightPct: 50,
+          reason:
+            masterDecision.plan.logicBreakdown?.locationReason ??
+            `Primary edge of ${basePlan.entryZone.zoneLabel} with closed ${execTf} trigger confirmation.`,
+        },
+        {
+          id: 'E2',
+          priceLow: e2Low,
+          priceHigh: e2High,
+          weightPct: 50,
+          reason:
+            'Deeper discount/premium retest inside valid structural OB/FVG origin to lower average risk.',
+        },
+      ],
+      avgEntry,
+      entryWorstEdge: worstEdge,
+      stop: {
+        price: slPrice,
+        distancePts: slDistPts,
+        distanceAtr: slDistAtr,
+        basis: `${execTf} Structural Zone Outer Edge + ATR Buffer`,
+        reason:
+          basePlan.logicBreakdown?.slTargetReason ??
+          `SL strictly outside zone edge ($${slPrice}) taaki stop-hunt wicks avoid hon.`,
+      },
+      tps: [
+        {
+          id: 'TP1',
+          price: tp1Price,
+          distancePts: round2(Math.abs(tp1Price - worstEdge)),
+          closePct: 45,
+          rr: rrTp1,
+          reason: 'First opposing structural liquidity pool / partial profit lock (Book 45%, move SL to BE).',
+        },
+        {
+          id: 'TP2',
+          price: tp2Price,
+          distancePts: round2(Math.abs(tp2Price - worstEdge)),
+          closePct: 30,
+          rr: rrTp2,
+          reason:
+            tradingMode === 'SWING_50_100'
+              ? '50–80 pt 4H Swing Objective & Value Area Edge (Book 30%, trail remaining runner).'
+              : `Daily 50–75 pt Expansion Objective (ADR14 ${adr14Pts ?? '—'} pts | Book 30%).`,
+        },
+        {
+          id: 'TP3',
+          price: tp3Price,
+          distancePts: round2(Math.abs(tp3Price - worstEdge)),
+          closePct: 25,
+          rr: rrTp3,
+          reason:
+            tradingMode === 'SWING_50_100'
+              ? '80–100+ pt Positional HTF Liquidity / Weekly Range Target (25% runner).'
+              : '70–85 pt Intraday Full ADR Expansion / Opposing HTF Zone (25% runner).',
+          trailRule: 'TP2 hit hone ke baad har closed 1H swing high/low ke peeche SL trail karein.',
+        },
+      ],
+      rrTp1,
+      rrTp2,
+      rrTp3,
+      position: {
+        accountBalanceUsd,
+        riskPct,
+        riskAmountUsd: posSize.riskAmountUsd,
+        lotSize: posSize.lotSize,
+        contractValueUsd: posSize.contractValueUsd,
+        maxAccountRiskPct: 2.0,
+      },
+      timeStop: '8 to 12 closed candles bina follow-through ke -> exit or tighten SL.',
+      invalidation: [
+        `${execTf} candle closes strictly beyond SL ($${slPrice})`,
+        dxyCheck.invalidationDxyLevel !== null
+          ? `DXY 4H candle closes above ${dxyCheck.invalidationDxyLevel} (for Long) or breaks below support`
+          : 'DXY adverse macro breakout on 4H candle close',
+        masterDecision.plan.invalidationCondition,
+      ],
+    };
+  }
+
+  // Dynamic Price Ladder from Live Zones & Pools
+  const ladderRaw: PriceLadderLevel[] = [
+    {
+      price: currentPrice,
+      label: `CURRENT LIVE SPOT (${bundle.quote.meta.status})`,
+      tf: execTf,
+      kind: 'CURRENT',
+      distancePts: 0,
+    },
+    {
+      price: round2((rangeLow + rangeHigh) / 2),
+      label: '50% Range Equilibrium (Mid-Range NO TRADE)',
+      tf: execTf,
+      kind: 'EQUILIBRIUM',
+      distancePts: round2((rangeLow + rangeHigh) / 2 - currentPrice),
+    },
+  ];
+  if (smc.nearestValidSupply) {
+    ladderRaw.push({
+      price: round2(smc.nearestValidSupply.lower),
+      label: `${smc.nearestValidSupply.label} (Str ${smc.nearestValidSupply.strength}/100)`,
+      tf: smc.nearestValidSupply.tf,
+      kind: 'SUPPLY',
+      distancePts: round2(smc.nearestValidSupply.lower - currentPrice),
+    });
+  }
+  if (smc.nearestValidDemand) {
+    ladderRaw.push({
+      price: round2(smc.nearestValidDemand.upper),
+      label: `${smc.nearestValidDemand.label} (Str ${smc.nearestValidDemand.strength}/100)`,
+      tf: smc.nearestValidDemand.tf,
+      kind: 'DEMAND',
+      distancePts: round2(smc.nearestValidDemand.upper - currentPrice),
+    });
+  }
+  for (const pool of (execSmc?.liquidityPools ?? []).slice(0, 3)) {
+    ladderRaw.push({
+      price: round2(pool.price),
+      label: `${pool.type} Pool`,
+      tf: execTf,
+      kind: 'POOL',
+      distancePts: round2(pool.price - currentPrice),
+    });
+  }
+  if (plan) {
+    ladderRaw.push({
+      price: plan.stop.price,
+      label: `Structural Stop-Loss (${plan.stop.distancePts} pts)`,
+      tf: execTf,
+      kind: 'SL',
+      distancePts: round2(plan.stop.price - currentPrice),
+    });
+    ladderRaw.push({
+      price: plan.tps[1].price,
+      label: `TP2 Target (+${plan.tps[1].distancePts} pts | 1:${plan.rrTp2}R)`,
+      tf: execTf,
+      kind: 'TP',
+      distancePts: round2(plan.tps[1].price - currentPrice),
+    });
+  }
+  const priceLadder = ladderRaw.sort((a, b) => b.price - a.price);
+
+  const mtfStructure: MtfStructureSummary[] = (['1D', '4H', '1H', '15M'] as DeeeprTimeframe[]).map(
+    (tf) => {
+      const cTf = bundle.candlesByTf[tf];
+      const sTf = smc.byTimeframe[tf];
+      return {
+        tf,
+        trend: sTf?.trend ?? 'NEUTRAL',
+        ema20: cTf?.ema20 ? round2(cTf.ema20) : null,
+        ema50: cTf?.ema50 ? round2(cTf.ema50) : null,
+        rsi14: cTf?.rsi14 ? round2(cTf.rsi14) : null,
+        atr14: cTf?.atr14 ? round2(cTf.atr14) : null,
+        biasDetail:
+          tf === '1D'
+            ? smc.dailyContext
+            : tf === '4H'
+              ? smc.bias4H
+              : tf === '1H'
+                ? smc.setup1H
+                : sTf?.trend ?? 'NEUTRAL',
+      };
+    }
+  );
+
+  const armedLevels = {
+    longLevel: smc.nearestValidDemand ? round2(smc.nearestValidDemand.upper) : null,
+    longCondition: smc.nearestValidDemand
+      ? `${smc.nearestValidDemand.label} ($${round2(smc.nearestValidDemand.lower)}–$${round2(smc.nearestValidDemand.upper)}) touch + closed ${execTf} bullish candle`
+      : 'No valid unmitigated Demand OB below current price',
+    shortLevel: smc.nearestValidSupply ? round2(smc.nearestValidSupply.lower) : null,
+    shortCondition: smc.nearestValidSupply
+      ? `${smc.nearestValidSupply.label} ($${round2(smc.nearestValidSupply.lower)}–$${round2(smc.nearestValidSupply.upper)}) touch + closed ${execTf} bearish rejection`
+      : 'No valid unmitigated Supply OB above current price',
+  };
+
+  const positionsMap: PositionsMap = {
+    cot: {
+      status: cftcCot.status,
+      managedMoneyNetContracts: cftcCot.managedMoneyNet,
+      managedMoneyWowDelta: cftcCot.managedMoneyWowDelta,
+      managedMoneyPercentile3y: cftcCot.percentile3y,
+      swapDealersNetContracts: cftcCot.swapDealersNet,
+      openInterestTotal: cftcCot.openInterest,
+      dataDate: cftcCot.reportDate ?? 'UNAVAILABLE',
+      lag: 'Weekly CFTC Filing (Tuesday positions)',
+      label: cftcCot.status === 'LIVE' ? 'REPORTED' : 'UNAVAILABLE',
+      source: cftcCot.source,
+    },
+    etf: {
+      status: 'UNAVAILABLE',
+      gldTonnesChange7d: null,
+      totalVaultTonnes: null,
+      weeklyFlowUsd: null,
+      note: 'SPDR GLD daily tonnes requires manual check at spdrgoldshares.com (no CORS JSON API).',
+      label: 'UNAVAILABLE',
+    },
+    options: {
+      status: 'UNAVAILABLE',
+      putCallRatio: null,
+      maxPainLevel: null,
+      bigStrikes: [],
+      note: 'COMEX GC options OI strikes require CME QuikStrike manual lookup (unavailable unauthenticated).',
+      label: 'UNAVAILABLE',
+    },
+    bankViews: [],
+    crowd: {
+      status: cftcCot.nonReportableLongPct !== null ? 'LIVE' : 'UNAVAILABLE',
+      retailLongPct: cftcCot.nonReportableLongPct,
+      percentile: cftcCot.percentile3y,
+      venue: 'CFTC COMEX Gold Non-Reportable Speculators',
+      trapZones: smc.byTimeframe[execTf]?.liquidityPools.slice(0, 2).map((p) => ({
+        levelLow: round2(p.price - atr15m * 0.2),
+        levelHigh: round2(p.price + atr15m * 0.2),
+        note: `${p.type} liquidity stop-hunt cluster`,
+      })) ?? [],
+      label: cftcCot.nonReportableLongPct !== null ? 'REPORTED' : 'UNAVAILABLE',
+    },
+    centralBanks: {
+      status: 'UNAVAILABLE',
+      netBuyingTrendTonnes: null,
+      topFacts: ['WGC Monthly Central Bank Reserve Survey requires manual verification at gold.org.'],
+      label: 'UNAVAILABLE',
+    },
+  };
+
+  const activeScore =
+    direction === 'SHORT'
+      ? masterDecision.shortQualityScore
+      : direction === 'LONG'
+        ? masterDecision.longQualityScore
+        : Math.max(masterDecision.longQualityScore, masterDecision.shortQualityScore);
+
+  const alignment: GoldAlignment =
+    smc.alignmentScore >= 75 && dxyCheck.alignmentWithGold === 'ALIGNED'
+      ? 'ALL_ALIGNED'
+      : dxyCheck.alignmentWithGold === 'CONFLICT' || smc.alignmentScore < 45
+        ? 'CONFLICT'
+        : 'PARTIAL';
+
+  const longReasonsFor: string[] = [
+    `1. Technical & Location: ${masterDecision.plan.logicBreakdown?.locationReason ?? armedLevels.longCondition}`,
+    `2. DXY & Macro: ${dxyCheck.dxyCanGoDownHinglish}`,
+    cftcCot.status === 'LIVE'
+      ? `3. Official CFTC COT (${cftcCot.reportDate}): Managed Money Net ${cftcCot.managedMoneyNet?.toLocaleString()} (${cftcCot.percentile3y}th 3Y pct, WoW ${cftcCot.managedMoneyWowDelta !== null ? `${cftcCot.managedMoneyWowDelta >= 0 ? '+' : ''}${cftcCot.managedMoneyWowDelta}` : '—'}).`
+      : '3. CFTC COT: Unavailable (0 weight applied).',
+    newsItems.length > 0
+      ? `4. Live News Wire: "${newsItems[0].title}" (${newsItems[0].source}).`
+      : '4. News Wire: Connecting live macro RSS feed.',
+  ];
+
+  const againstReasons: string[] = [
+    ...(masterDecision.plan.missingConditions.slice(0, 2)),
+    `1. Counter-Side Risk: ${masterDecision.plan.logicBreakdown?.whyOtherSideRejected ?? 'Opposing HTF OB reaction ya DXY spike SL hit kar sakta hai.'}`,
+  ];
+
+  const whatCouldGoWrong = [
+    `DXY breakout above ${dxyCheck.invalidationDxyLevel ?? 'resistance'} will pressure XAUUSD lower.`,
+    `Today ADR consumed ${todayRangePts ?? '—'} / ${adr14Pts ?? '—'} pts; late chasing outside discount/premium lowers R:R.`,
+    'Sudden US CPI / Fed / Payroll surprise can spike 25–45 pts across stops.',
+  ];
+
+  const usdInr = macro.usdInr ?? null;
+  const mcxInrPer10g =
+    usdInr !== null ? Math.round(currentPrice * (10 / 31.1034768) * usdInr) : null;
+
+  const missingData = Array.from(
+    new Set([
+      ...masterDecision.missingData,
+      ...(cftcCot.status === 'UNAVAILABLE' ? ['CFTC Gold COT unavailable'] : []),
+      'SPDR GLD daily ETF tonnes & CME options OI (manual verification; weight 0)',
+    ])
+  );
+
+  const warnings = Array.from(
+    new Set([
+      ...masterDecision.warnings,
+      ...(blackoutActive ? [`TIER_1_BLACKOUT: ${calendarWindow.windowLabel ?? 'Active'}`] : []),
+      ...(isMidRange ? ['MID_RANGE_NO_TRADE: Price sitting between 43%-57% equilibrium'] : []),
+    ])
+  );
+
+  const wfProof = walkForwardReport
+    ? {
+        barsTested: walkForwardReport.barsTested,
+        sampleSize: walkForwardReport.overall.sampleSize,
+        wins: walkForwardReport.overall.wins,
+        losses: walkForwardReport.overall.losses,
+        winRatePct: walkForwardReport.overall.winRatePct,
+        profitFactor: walkForwardReport.overall.profitFactor,
+        avgR: walkForwardReport.overall.avgR,
+        netReturnPct: walkForwardReport.overall.netReturnPct,
+        statusMessage: walkForwardReport.statusMessage,
+      }
+    : null;
+
+  const modeLabelText =
+    tradingMode === 'DAILY_70_80'
+      ? `Daily Intraday Mode (50–80 pt structural ADR14 horizon | ADR14: ${adr14Pts ?? '—'} pts)`
+      : 'Swing Expansion Mode (50–100+ pt 4H/1D structural horizon)';
+
+  const hinglishReportSections = {
+    bottomLine: `Verdict: ${masterVerdict} | Mode: ${modeLabelText} | SQ: ${activeScore}/100 (Long ${masterDecision.longQualityScore}, Short ${masterDecision.shortQualityScore}) | Live XAUUSD: $${currentPrice} (${bundle.quote.meta.source}).`,
+    entryKahanAurKyun: plan
+      ? `${plan.isStandbyArmedOnly ? '[ARMED STANDBY — TRIGGER PENDING] ' : ''}Entry E1 ($${plan.entries[0].priceLow}–$${plan.entries[0].priceHigh}) + E2 ($${plan.entries[1].priceLow}–$${plan.entries[1].priceHigh}), Avg $${plan.avgEntry}. Kyun: ${plan.entries[0].reason}`
+      : `WAIT (${execTf}): ${masterDecision.plan.detailedReasoning}`,
+    stopLossKahanAurKyun: plan
+      ? `SL: $${plan.stop.price} (${plan.stop.distancePts} pts / ${plan.stop.distanceAtr} ATR). Kyun: ${plan.stop.reason}`
+      : 'WAIT: Koi active SL nahi jab tak valid level par candle close confirm na ho.',
+    tpsKahanAurKyun: plan
+      ? `TP1: $${plan.tps[0].price} (+${plan.tps[0].distancePts} pts, 1:${plan.rrTp1}R) | TP2: $${plan.tps[1].price} (+${plan.tps[1].distancePts} pts, 1:${plan.rrTp2}R) | TP3: $${plan.tps[2].price} (+${plan.tps[2].distancePts} pts, 1:${plan.rrTp3}R). Note: Yeh real chart structure par based targets hain, daily fixed points ki guarantee nahi.`
+      : `WAIT: Daily ADR14 = ${adr14Pts ?? '—'} pts (Remaining room: ${remainingRoomPts ?? '—'} pts). Armed targets level confirm hone par compute honge.`,
+    kyunDirectionChain: `${masterDecision.plan.logicBreakdown?.technicalSummaryHinglish ?? ''} | ${masterDecision.plan.logicBreakdown?.macroReason ?? ''}`,
+    dxyKyaKarSaktaHai: `${dxyCheck.dxyCanGoDownHinglish} ${dxyCheck.dxyCanGoUpHinglish}`,
+    positionsKahanOpenHain:
+      cftcCot.status === 'LIVE'
+        ? `CFTC Gold COT (${cftcCot.reportDate}): Managed Money Net Long ${cftcCot.managedMoneyNet?.toLocaleString()} contracts (${cftcCot.percentile3y}th percentile), Swap Net ${cftcCot.swapDealersNet?.toLocaleString()}, Retail Non-Reportable ${cftcCot.nonReportableLongPct}% Long.`
+        : 'CFTC Live COT unavailable; ETF/Options manually check karein.',
+    eventsFilter: `${blackoutActive ? 'BLACKOUT ACTIVE — Naye entries paused.' : 'Clear — koi immediate NFP/Tier-1 blackout active nahi.'} Live headlines: ${newsItems[0]?.title ?? 'Pending'}.`,
+    oppositeSideCase: masterDecision.plan.logicBreakdown?.whyOtherSideRejected ?? againstReasons.join(' | '),
+    invalidationAurRisks: plan ? plan.invalidation.join(' | ') : whatCouldGoWrong.join(' | '),
+    dataKiKami: missingData.join(' | '),
+  };
+
+  return {
+    asOfIST: new Date(bundle.fetchedAtMs).toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata' }) + ' IST',
+    evaluatedAtMs: bundle.fetchedAtMs,
+    asset: 'XAUUSD',
+    currentPrice,
+    change24hPct: bundle.quote.change24hPct,
+    isLiveData: bundle.dataHealthOverall !== 'UNAVAILABLE',
+    feedHealth: bundle.dataHealthOverall === 'LIVE' ? 'LIVE' : bundle.dataHealthOverall === 'DELAYED' ? 'DELAYED' : 'UNAVAILABLE',
+    dataSourceSummary: `${bundle.quote.meta.source} + ${macro.dxyMeta.source}`,
+    priceNote: bundle.candlesByTf['15M']?.meta.proxyNote ?? null,
+    tradingMode,
+    execTimeframe: execTf,
+    session,
+    masterVerdict,
+    adrMetrics: {
+      adr14Pts,
+      todayRangePts,
+      todayHigh,
+      todayLow,
+      remainingRoomPts,
+      atr15m: round2(atr15m),
+      atr1h: round2(atr1h),
+      atr4h: round2(atr4h),
+      captureTargetWindow:
+        tradingMode === 'DAILY_70_80' ? '50–80 pts Daily Expansion Target' : '50–100+ pts Swing Expansion Target',
+    },
+    macroContext: {
+      mcxInrPer10g,
+      usdInrRate: usdInr,
+      eurUsd: macro.eurUsd ?? null,
+      usdJpy: macro.usdJpy ?? null,
+      goldSilverRatio: macro.goldSilverRatio ?? null,
+      usTreasuryYieldPct: yieldVal,
+      sp500Price: macro.sp500Price ?? null,
+      sp500ChangePct: macro.sp500ChangePct ?? null,
+      globalRegime: masterDecision.globalWorld?.riskRegime ?? 'UNAVAILABLE',
+    },
+    mtfStructure,
+    priceLadder,
+    armedLevels,
+    location: {
+      htfBias: smc.bias4H === 'BULLISH' ? 'BULLISH' : smc.bias4H === 'BEARISH' ? 'BEARISH' : 'RANGE',
+      rangeLow,
+      rangeHigh,
+      rangePositionP,
+      zoneGrade,
+      zone: activeZone
+        ? {
+            low: round2(activeZone.lower),
+            high: round2(activeZone.upper),
+            types: [activeZone.label],
+            status: activeZone.status === 'UNTESTED' ? 'FRESH' : activeZone.status === 'TESTED' ? 'TESTED' : 'MITIGATED',
+            tf: activeZone.tf,
+          }
+        : null,
+      roomToOpposingR: masterDecision.plan.opposingRoomR ?? 0,
+      isMidRangeNoTrade: isMidRange,
+    },
+    setup: {
+      family: setupFamily,
+      direction,
+      trigger: {
+        tf: execTf,
+        condition:
+          masterDecision.plan.logicBreakdown?.triggerProof ??
+          `Closed ${execTf} confirmation candle required`,
+        closedCandleConfirmed: masterVerdict === 'LONG' || masterVerdict === 'SHORT',
+      },
+    },
+    plan,
+    why: {
+      longScore: masterDecision.longQualityScore,
+      shortScore: masterDecision.shortQualityScore,
+      activeScore,
+      alignment,
+      layers,
+      reasonsFor: longReasonsFor,
+      reasonsAgainst: againstReasons,
+      whatCouldGoWrong,
+    },
+    dxyCheck,
+    positionsMap,
+    liveNews: {
+      status: newsDigest?.status ?? 'UNAVAILABLE',
+      source: newsDigest?.source ?? 'FXStreet / MarketWatch / Investing RSS',
+      headlines: newsItems,
+    },
+    events: {
+      next24h: newsItems.slice(0, 5).map((item, idx) => ({
+        id: `news-${idx}`,
+        event: item.title,
+        timeIST: new Date(item.publishedAtMs).toLocaleTimeString('en-IN', {
+          timeZone: 'Asia/Kolkata',
+          hour: '2-digit',
+          minute: '2-digit',
+        }) + ' IST',
+        tier: idx < 2 ? 1 : 2,
+        forecast: item.sentimentHint,
+        previous: item.source,
+        isInsideNoTradeWindow: blackoutActive,
+      })),
+      noTradeWindows: [
+        calendarWindow.windowLabel ?? 'Pre/Post Tier-1 Window (30m before US CPI/FOMC/NFP)',
+        'Closed-candle trigger mandatory — no chasing inside 43–57% mid-range equilibrium',
+      ],
+      fridayWeekendRiskActive: session === 'WEEKEND_CLOSED',
+      blackoutActive,
+      blackoutLabel: calendarWindow.windowLabel ?? (hasManualBlackout ? 'Manual Event Blackout' : null),
+    },
+    walkForwardProof: wfProof,
+    confidence:
+      masterDecision.calibratedConfidence >= 70
+        ? 'HIGH'
+        : masterDecision.calibratedConfidence >= 45
+          ? 'MEDIUM'
+          : 'LOW',
+    confidenceBasis: masterDecision.confidenceBasis,
+    hinglishReportSections,
+    warnings,
+    missingData,
+    disclaimer:
+      'Institutional Gold Research Engine (Live Feeds). 50–100 pt aur 70–80 pt modes structural ATR/ADR targets hain — daily fixed points ya profit ki koi guarantee nahi hai. Leveraged XAUUSD CFDs me strict risk control rakhein.',
+  };
+}
+
+// ============================================================================
+// 6. SIMULATED WHAT-IF WRAPPER (KEPT FOR OPTIONAL WHAT-IF MODE & UNIT TESTS)
 // ============================================================================
 
 export interface GoldEngineParams {
@@ -619,246 +1551,132 @@ export interface GoldEngineParams {
   sourceConflictPct?: number;
   fridayWeekendRiskActive?: boolean;
   htfTrend?: 'BULLISH' | 'BEARISH' | 'RANGE';
+  tradingMode?: GoldTradingMode;
   lifecycleState?: {
     currentVerdict?: string;
     stopHitCooldownActive?: boolean;
   };
 }
 
-/**
- * Validates state machine transition according to Rule T10:
- * Direct LONG <-> SHORT flip is forbidden. Must transition through WAIT.
- * Stop hit initiates mandatory 4-candle cooldown.
- */
-export function validateGoldLifecycleTransition(
-  currentVerdict: 'LONG' | 'SHORT' | 'WAIT' | 'ARMED_LONG' | 'ARMED_SHORT',
-  newCandidateVerdict: 'LONG' | 'SHORT' | 'WAIT' | 'ARMED_LONG' | 'ARMED_SHORT',
-  candlesSinceStopHit?: number
-): { allowed: boolean; verdict: 'LONG' | 'SHORT' | 'WAIT' | 'ARMED_LONG' | 'ARMED_SHORT'; reason: string } {
-  if (candlesSinceStopHit !== undefined && candlesSinceStopHit < 4) {
-    return {
-      allowed: false,
-      verdict: 'WAIT',
-      reason: `STOP_HIT_COOLDOWN: Only ${candlesSinceStopHit}/4 candles elapsed since stop-loss. Cooldown active.`
-    };
-  }
-
-  if ((currentVerdict === 'LONG' && newCandidateVerdict === 'SHORT') || (currentVerdict === 'SHORT' && newCandidateVerdict === 'LONG')) {
-    return {
-      allowed: false,
-      verdict: 'WAIT',
-      reason: 'DIRECT_FLIP_FORBIDDEN: Must transition through WAIT and establish fresh closed-candle zone confirmation.'
-    };
-  }
-
-  return { allowed: true, verdict: newCandidateVerdict, reason: 'VALID_TRANSITION' };
-}
-
 export function runDeeeprGoldEntryEngine(params: GoldEngineParams): MasterGoldEntryOutput {
   const currentPrice = params.currentPrice;
-  const atr1h = params.atr1h || 18.5;
-  const atr15m = params.atr15m || 6.2;
-  const rangeLow = params.rangeLow || (currentPrice - 65);
-  const rangeHigh = params.rangeHigh || (currentPrice + 55);
+  const atr1h = params.atr1h || Math.max(12, currentPrice * 0.0045);
+  const atr15m = params.atr15m || Math.max(5, currentPrice * 0.002);
+  const rangeLow = params.rangeLow || round2(currentPrice - 45);
+  const rangeHigh = params.rangeHigh || round2(currentPrice + 45);
   const accountBalance = params.accountBalanceUsd || 10000;
   const riskPct = params.riskPct || 1.0;
-  const warnings: string[] = [];
-  const missingData: string[] = [];
+  const tradingMode: GoldTradingMode = params.tradingMode ?? 'DAILY_70_80';
 
-  // T11: Check for Stale / Conflicting Data (> 0.3% source conflict)
-  const isSourceConflict = params.sourceConflictPct !== undefined && params.sourceConflictPct > 0.3;
-  if (isSourceConflict) {
-    warnings.push(`SOURCE_CONFLICT: Price discrepancy of ${params.sourceConflictPct}% exceeds 0.3% threshold across feeds.`);
-  }
-
-  // T7: Check for Tier-1 Event Blackout Window (within 30m)
-  const isTier1Blackout = params.hasTier1EventWithin30m === true;
-  if (isTier1Blackout) {
-    warnings.push('TIER_1_EVENT_BLACKOUT: High-impact economic event within 30m window. New entries prohibited.');
-  }
-
-  // T10: Lifecycle Cooldown Check
-  const isStopCooldown = params.lifecycleState?.stopHitCooldownActive === true;
-  if (isStopCooldown) {
-    warnings.push('STOP_HIT_COOLDOWN: Cooldown active following stop-loss hit. Minimum 4 candles required.');
-  }
-
-  // 1. Location & Range Position
   const rangePositionP = calculateRangePositionP(currentPrice, rangeLow, rangeHigh);
-  const isMidRange = rangePositionP > 0.45 && rangePositionP < 0.55;
-  if (isMidRange) {
-    warnings.push('MID_RANGE_NO_TRADE: Price between 0.45 and 0.55 range equilibrium.');
-  }
+  const isMidRange = rangePositionP > 0.43 && rangePositionP < 0.57;
+  const isSourceConflict = (params.sourceConflictPct ?? 0) > 0.3;
+  const isTier1Blackout = params.hasTier1EventWithin30m === true;
+  const isStopCooldown = params.lifecycleState?.stopHitCooldownActive === true;
 
-  // Confluence Grade Evaluation
-  const zoneGrade: ZoneGrade = rangePositionP <= 0.40 ? 'A' : rangePositionP >= 0.60 ? 'A' : 'B';
-  const htfBias: 'BULLISH' | 'BEARISH' | 'RANGE' = params.htfTrend ?? (currentPrice > rangeLow + (rangeHigh - rangeLow) * 0.4 ? 'BULLISH' : 'BEARISH');
+  const htfBias: 'BULLISH' | 'BEARISH' | 'RANGE' =
+    params.htfTrend ?? (rangePositionP <= 0.45 ? 'BULLISH' : rangePositionP >= 0.55 ? 'BEARISH' : 'RANGE');
 
-  // Room to opposing zone
-  const roomToOpposingPts = Math.abs(params.nearestResistance - currentPrice);
-  const roomToOpposingR = +(roomToOpposingPts / (atr1h * 1.5)).toFixed(1);
+  const zoneGrade: ZoneGrade =
+    rangePositionP <= 0.4 || rangePositionP >= 0.6 ? 'A' : !isMidRange ? 'B' : 'NONE';
 
-  // 2. Evaluate 8 Why Layers
-  const whyResults = evaluateWhyLayers({
-    fedRateCutProb: params.fedRateCutProb ?? 76,
-    us10yRealYield: params.us10yRealYield ?? 1.88,
-    dxyPrice: params.dxyPrice ?? 102.35,
-    dxyChange24h: -0.22,
-    dxyTrend: params.dxyTrend ?? 'BEARISH',
-    cotManagedMoneyPercentile: params.cotPercentile ?? 84,
-    cotWeeklyNetChangeContracts: 4800,
-    gldEtfFlowWeeklyTonnes: 4.2,
-    centralBankNetBuyingTonnesMonthly: 28.4,
-    retailLongPct: params.retailLongPct ?? 52,
-    zoneGrade,
-    htfTrendAligned: htfBias === 'BULLISH',
-    hasTier1EventWithin30m: isTier1Blackout
-  });
+  const dxyVal = params.dxyPrice ?? null;
+  const dxyTrend = params.dxyTrend ?? 'NEUTRAL';
+  const dxyBull = dxyTrend === 'BULLISH';
+  const dxyBear = dxyTrend === 'BEARISH';
 
-  // 3. Determine Direction following Master Arbiter Rules
+  const longScore = Math.max(
+    0,
+    Math.min(
+      100,
+      Math.round(
+        50 +
+          (rangePositionP <= 0.43 ? 20 : rangePositionP >= 0.57 ? -20 : -15) +
+          (htfBias === 'BULLISH' ? 14 : htfBias === 'BEARISH' ? -14 : 0) +
+          (dxyBear ? 10 : dxyBull ? -14 : 0) -
+          (isTier1Blackout ? 25 : 0)
+      )
+    )
+  );
+  const shortScore = Math.max(
+    0,
+    Math.min(
+      100,
+      Math.round(
+        50 +
+          (rangePositionP >= 0.57 ? 20 : rangePositionP <= 0.43 ? -20 : -15) +
+          (htfBias === 'BEARISH' ? 14 : htfBias === 'BULLISH' ? -14 : 0) +
+          (dxyBull ? 10 : dxyBear ? -14 : 0) -
+          (isTier1Blackout ? 25 : 0)
+      )
+    )
+  );
+
+  const oppTarget = longScore >= shortScore ? params.nearestResistance : params.nearestSupport;
+  const roomToOpposingR = round2(Math.abs(oppTarget - currentPrice) / Math.max(1, atr15m * 1.5));
+
   let direction: GoldDirection = 'WAIT';
-  let setupFamily: GoldEntrySetupFamily = 'G2_PULLBACK_CONTINUATION';
   let masterVerdict: MasterGoldEntryOutput['masterVerdict'] = 'WAIT';
-
-  // Hard Gates to force WAIT: Source Conflict, Event Blackout, Stop Cooldown, Mid-Range
-  if (isSourceConflict || isTier1Blackout || isStopCooldown || isMidRange) {
-    direction = 'WAIT';
-    masterVerdict = 'WAIT';
-  } else if (whyResults.longScore >= 70 && roomToOpposingR >= 1.5 && whyResults.alignment !== 'CONFLICT') {
-    direction = 'LONG';
-    setupFamily = 'G2_PULLBACK_CONTINUATION';
-    masterVerdict = 'LONG';
-  } else if (whyResults.shortScore >= 70 && roomToOpposingR >= 1.5 && whyResults.alignment !== 'CONFLICT') {
-    direction = 'SHORT';
-    setupFamily = 'G2_PULLBACK_CONTINUATION';
-    masterVerdict = 'SHORT';
-  } else if (whyResults.longScore >= 60 || whyResults.shortScore >= 60) {
-    direction = whyResults.longScore >= whyResults.shortScore ? 'LONG' : 'SHORT';
-    setupFamily = 'G1_SWEEP_REVERSAL';
-    masterVerdict = direction === 'LONG' ? 'ARMED_LONG' : 'ARMED_SHORT';
-  } else {
-    direction = 'WAIT';
-    masterVerdict = 'WAIT';
+  if (!isSourceConflict && !isTier1Blackout && !isStopCooldown && !isMidRange) {
+    if (longScore >= 70 && roomToOpposingR >= 1.5) {
+      direction = 'LONG';
+      masterVerdict = 'LONG';
+    } else if (shortScore >= 70 && roomToOpposingR >= 1.5) {
+      direction = 'SHORT';
+      masterVerdict = 'SHORT';
+    } else if (longScore >= 60 || shortScore >= 60) {
+      direction = longScore >= shortScore ? 'LONG' : 'SHORT';
+      masterVerdict = direction === 'LONG' ? 'ARMED_LONG' : 'ARMED_SHORT';
+    }
   }
 
-  // 4. Generate Trade Plan (Only if NOT in hard WAIT)
   let plan: GoldTradePlan | null = null;
-
-  if (direction !== 'WAIT' && masterVerdict !== 'WAIT') {
+  if (direction !== 'WAIT') {
     const isLong = direction === 'LONG';
+    const e1Low = round2(isLong ? currentPrice - atr15m * 0.4 : currentPrice);
+    const e1High = round2(isLong ? currentPrice : currentPrice + atr15m * 0.4);
+    const e2Low = round2(isLong ? currentPrice - atr15m * 1.0 : currentPrice + atr15m * 0.55);
+    const e2High = round2(isLong ? currentPrice - atr15m * 0.5 : currentPrice + atr15m * 1.0);
+    const worstEdge = isLong ? e1High : e1Low;
 
-    // Entry Tranches: E1 (50% touch) & E2 (50% deeper/retest)
-    let e1Low: number;
-    let e1High: number;
-    let e2Low: number;
-    let e2High: number;
-    let slPrice: number;
-    let tp1Price: number;
-    let tp2Price: number;
-    let tp3Price: number;
+    const minSl = tradingMode === 'SWING_50_100' ? 15 : 10;
+    const maxSl = tradingMode === 'SWING_50_100' ? 35 : 25;
+    const rawDist = Math.max(minSl, Math.min(maxSl, round2(atr1h * 0.9)));
+    const slPrice = round2(isLong ? worstEdge - rawDist : worstEdge + rawDist);
 
-    if (isLong) {
-      e1Low = currentPrice - atr15m * 0.4;
-      e1High = currentPrice;
-      e2Low = currentPrice - atr15m * 1.0;
-      e2High = currentPrice - atr15m * 0.6;
+    const tp1Span = Math.max(rawDist * 1.5, tradingMode === 'SWING_50_100' ? 32 : 25);
+    const tp2Span = Math.max(rawDist * 2.5, tradingMode === 'SWING_50_100' ? 58 : 52);
+    const tp3Span = Math.max(rawDist * 3.8, tradingMode === 'SWING_50_100' ? 92 : 76);
 
-      const worstEdge = Math.max(e1High, e2High);
-      // SL beyond structural swing - 0.5 ATR buffer, avoiding exact round number
-      const rawSl = e2Low - atr1h * 0.8;
-      // If rawSl ends in .00 or .50, push it 1.2 pts lower for pool protection
-      slPrice = +(Math.round(rawSl) === rawSl ? rawSl - 1.2 : rawSl).toFixed(2);
-      const slDist = worstEdge - slPrice;
+    const tp1Price = round2(isLong ? worstEdge + tp1Span : worstEdge - tp1Span);
+    const tp2Price = round2(isLong ? worstEdge + tp2Span : worstEdge - tp2Span);
+    const tp3Price = round2(isLong ? worstEdge + tp3Span : worstEdge - tp3Span);
 
-      // Targets: TP1 >= 1.5R, TP2 >= 2.5R, TP3 >= 4R
-      tp1Price = +(worstEdge + slDist * 1.55).toFixed(2);
-      tp2Price = +(worstEdge + slDist * 2.65).toFixed(2);
-      tp3Price = +(worstEdge + slDist * 4.20).toFixed(2);
-    } else {
-      e1Low = currentPrice;
-      e1High = currentPrice + atr15m * 0.4;
-      e2Low = currentPrice + atr15m * 0.6;
-      e2High = currentPrice + atr15m * 1.0;
-
-      const worstEdge = Math.min(e1Low, e2Low);
-      const rawSl = e2High + atr1h * 0.8;
-      slPrice = +(Math.round(rawSl) === rawSl ? rawSl + 1.2 : rawSl).toFixed(2);
-      const slDist = slPrice - worstEdge;
-
-      tp1Price = +(worstEdge - slDist * 1.55).toFixed(2);
-      tp2Price = +(worstEdge - slDist * 2.65).toFixed(2);
-      tp3Price = +(worstEdge - slDist * 4.20).toFixed(2);
-    }
-
-    const entryZone: [number, number] = isLong ? [e2Low, e1High] : [e1Low, e2High];
-    const rrTp1 = calculateWorstEdgeRr(direction, entryZone, slPrice, tp1Price);
-    const rrTp2 = calculateWorstEdgeRr(direction, entryZone, slPrice, tp2Price);
-    const rrTp3 = calculateWorstEdgeRr(direction, entryZone, slPrice, tp3Price);
-
-    const slDistPts = +Math.abs(currentPrice - slPrice).toFixed(1);
-    const posSize = calculatePositionSize(accountBalance, riskPct, slDistPts);
+    const rrTp1 = calculateWorstEdgeRr(direction, [Math.min(e2Low, e1Low), Math.max(e2High, e1High)], slPrice, tp1Price);
+    const rrTp2 = calculateWorstEdgeRr(direction, [Math.min(e2Low, e1Low), Math.max(e2High, e1High)], slPrice, tp2Price);
+    const rrTp3 = calculateWorstEdgeRr(direction, [Math.min(e2Low, e1Low), Math.max(e2High, e1High)], slPrice, tp3Price);
+    const posSize = calculatePositionSize(accountBalance, riskPct, rawDist, currentPrice);
 
     plan = {
-      validTillIST: 'Next 4H Closed Candle / End of NY Session (23:30 IST)',
+      isStandbyArmedOnly: masterVerdict === 'ARMED_LONG' || masterVerdict === 'ARMED_SHORT',
+      validTillIST: 'What-If Simulation Mode',
       entries: [
-        {
-          id: 'E1',
-          priceLow: +e1Low.toFixed(2),
-          priceHigh: +e1High.toFixed(2),
-          weightPct: 50,
-          reason: isLong
-            ? 'First valid touch of 15m Demand OB + Anchored VWAP support with closed candle trigger'
-            : 'First valid touch of 15m Supply OB + Anchored VWAP resistance with closed candle trigger'
-        },
-        {
-          id: 'E2',
-          priceLow: +e2Low.toFixed(2),
-          priceHigh: +e2High.toFixed(2),
-          weightPct: 50,
-          reason: isLong
-            ? 'Deep discount liquidity retest inside 1H FVG boundary to optimize average execution price'
-            : 'Premium liquidity retest inside 1H FVG boundary to optimize average execution price'
-        }
+        { id: 'E1', priceLow: e1Low, priceHigh: e1High, weightPct: 50, reason: 'Simulated Zone Edge 1' },
+        { id: 'E2', priceLow: e2Low, priceHigh: e2High, weightPct: 50, reason: 'Simulated Zone Edge 2' },
       ],
-      avgEntry: +((isLong ? (e1High + e2Low) / 2 : (e1Low + e2High) / 2)).toFixed(2),
-      entryWorstEdge: isLong ? Math.max(e1High, e2High) : Math.min(e1Low, e2Low),
+      avgEntry: round2((e1High + e2Low) / 2),
+      entryWorstEdge: worstEdge,
       stop: {
         price: slPrice,
-        distancePts: slDistPts,
-        distanceAtr: +(slDistPts / atr1h).toFixed(2),
-        basis: '1H Structural Swing Far Edge + 0.5x ATR Buffer + Pool Protection',
-        reason: isLong
-          ? `SL placed strictly below 1H demand origin swing ($${slPrice}) with 0.5 ATR buffer to prevent retail stop-hunt wicks.`
-          : `SL placed strictly above 1H supply origin swing ($${slPrice}) with 0.5 ATR buffer to prevent retail stop-hunt wicks.`
+        distancePts: rawDist,
+        distanceAtr: round2(rawDist / atr15m),
+        basis: 'What-If Structural Buffer',
+        reason: `Simulated SL ($${slPrice}) beyond zone edge`,
       },
       tps: [
-        {
-          id: 'TP1',
-          price: tp1Price,
-          distancePts: +Math.abs(tp1Price - currentPrice).toFixed(1),
-          closePct: 45,
-          rr: rrTp1,
-          reason: isLong
-            ? 'Nearest untouched opposing 15m liquidity pool / Prior Day High POC area (Take 45%, SL to Breakeven)'
-            : 'Nearest untouched opposing 15m liquidity pool / Prior Day Low POC area (Take 45%, SL to Breakeven)'
-        },
-        {
-          id: 'TP2',
-          price: tp2Price,
-          distancePts: +Math.abs(tp2Price - currentPrice).toFixed(1),
-          closePct: 30,
-          rr: rrTp2,
-          reason: 'Major 4H Structural Resistance / Volume Profile Value Area High (Take 30%, trail rest)'
-        },
-        {
-          id: 'TP3',
-          price: tp3Price,
-          distancePts: +Math.abs(tp3Price - currentPrice).toFixed(1),
-          closePct: 25,
-          rr: rrTp3,
-          reason: 'Daily HTF Expansion Zone / Liquidity Run objective (Hold 25% runner with 1H swing trailing)',
-          trailRule: 'Trail Stop Loss behind each consecutive 1H higher low after TP2 hit.'
-        }
+        { id: 'TP1', price: tp1Price, distancePts: round2(tp1Span), closePct: 45, rr: rrTp1, reason: 'TP1 Simulated Target' },
+        { id: 'TP2', price: tp2Price, distancePts: round2(tp2Span), closePct: 30, rr: rrTp2, reason: 'TP2 Simulated Target' },
+        { id: 'TP3', price: tp3Price, distancePts: round2(tp3Span), closePct: 25, rr: rrTp3, reason: 'TP3 Simulated Target' },
       ],
       rrTp1,
       rrTp2,
@@ -869,174 +1687,154 @@ export function runDeeeprGoldEntryEngine(params: GoldEngineParams): MasterGoldEn
         riskAmountUsd: posSize.riskAmountUsd,
         lotSize: posSize.lotSize,
         contractValueUsd: posSize.contractValueUsd,
-        maxAccountRiskPct: 2.0
+        maxAccountRiskPct: 2.0,
       },
-      timeStop: '8 to 12 candles without follow-through -> exit at market.',
-      invalidation: [
-        isLong
-          ? 'Candle closes below structural demand floor ($' + slPrice + ')'
-          : 'Candle closes above structural supply ceiling ($' + slPrice + ')',
-        'DXY breaks and closes above 104.25 resistance on 4H timeframe',
-        'US 10-Year Real Yield crosses above 2.15%'
-      ]
+      timeStop: '8–12 candles without follow-through',
+      invalidation: [`Close beyond $${slPrice}`],
     };
   }
 
-  // 5. DXY Cross-Check
-  const dxyCheck = evaluateDxyCrossCheck(
-    direction,
-    params.dxyPrice ?? 102.35,
-    params.dxyTrend ?? 'BEARISH',
-    params.us10yRealYield ?? 1.88
-  );
-
-  // 6. Positions Map (COT, ETFs, Options, Banks, Retail)
-  const positionsMap: PositionsMap = {
-    cot: {
-      managedMoneyNetContracts: 248500,
-      managedMoneyPercentile3y: params.cotPercentile ?? 84,
-      swapDealersNetContracts: -284000,
-      openInterestTotal: 512000,
-      dataDate: '2026-10-20',
-      lag: '3-Day Lag (Released Friday)',
-      label: 'REPORTED'
-    },
-    etf: {
-      gldTonnesChange7d: 4.2,
-      totalVaultTonnes: 3210,
-      weeklyFlowUsd: 385000000,
-      label: 'REPORTED'
-    },
-    options: {
-      putCallRatio: 0.68,
-      maxPainLevel: 2700,
-      bigStrikes: [
-        { strike: 2750, oiContracts: 14200, type: 'CALL' },
-        { strike: 2700, oiContracts: 18500, type: 'CALL' },
-        { strike: 2650, oiContracts: 12800, type: 'PUT' }
-      ],
-      label: 'REPORTED'
-    },
-    bankViews: [
-      {
-        bank: 'Goldman Sachs',
-        date: '2026-10-18',
-        priceTarget: 2900,
-        thesis: 'Structural central bank buying and private wealth hedging',
-        source: 'Goldman Sachs Global Investment Research: Gold Outlook Q4',
-        label: 'PUBLISHED_VIEWS'
-      },
-      {
-        bank: 'J.P. Morgan',
-        date: '2026-10-15',
-        priceTarget: 2850,
-        thesis: 'Fed rate-cutting cycle and ETF asset reallocation',
-        source: 'J.P. Morgan Global Commodities Strategy Note',
-        label: 'PUBLISHED_VIEWS'
-      },
-      {
-        bank: 'UBS Global Wealth',
-        date: '2026-10-12',
-        priceTarget: 2800,
-        thesis: 'Geopolitical hedging and US fiscal deficit expansion',
-        source: 'UBS Chief Investment Office Commodity Forecast',
-        label: 'PUBLISHED_VIEWS'
-      }
-    ],
-    crowd: {
-      retailLongPct: 52,
-      percentile: 54,
-      venue: 'OANDA / IG Sentiment Feed',
-      trapZones: [
-        { levelLow: 2750, levelHigh: 2755, note: 'Obvious double-top resistance stop cluster' },
-        { levelLow: 2685, levelHigh: 2690, note: 'Trendline support retail liquidation pool' }
-      ],
-      label: 'ESTIMATED'
-    },
-    centralBanks: {
-      netBuyingTrendTonnes: 28.4,
-      topFacts: [
-        'PBOC added physical gold for 11th consecutive month (+2.8t)',
-        'Reserve Bank of India increased foreign gold reserve allocation to 9.2%',
-        'Central banks share of global annual demand stands at record 23%'
-      ],
-      label: 'REPORTED'
-    }
-  };
-
-  // 7. Calendar Events
-  const events = {
-    next24h: [
-      { id: 'ev-1', event: 'US Consumer Confidence (Conference Board)', timeIST: '19:30 IST', tier: 2 as const, forecast: '108.0', previous: '108.7', isInsideNoTradeWindow: false },
-      { id: 'ev-2', event: 'US Q3 GDP Preliminary Release', timeIST: '18:00 IST (Tomorrow)', tier: 1 as const, forecast: '2.8%', previous: '3.0%', isInsideNoTradeWindow: false }
-    ],
-    noTradeWindows: [
-      'Pre-Event Blackout: 30 min before US GDP (17:30–18:00 IST)',
-      'Post-Event Volatility Buffer: 15 min after Tier-1 release'
-    ],
-    fridayWeekendRiskActive: params.fridayWeekendRiskActive ?? false
-  };
-
-  // 8. 11-Section Hinglish Report
-  const hinglishReportSections = {
-    bottomLine: `Decision: ${masterVerdict} (Setup Quality Long: ${whyResults.longScore} vs Short: ${whyResults.shortScore}, Alignment: ${whyResults.alignment}). Zone Grade: ${zoneGrade} (${rangePositionP <= 0.4 ? 'Discount Zone' : rangePositionP >= 0.6 ? 'Premium Zone' : 'Mid-Range Chop'}).`,
-    entryKahanAurKyun: plan
-      ? `Entry Zone: E1 ($${plan.entries[0].priceLow}–$${plan.entries[0].priceHigh}) 50% + E2 ($${plan.entries[1].priceLow}–$${plan.entries[1].priceHigh}) 50%. Average Entry: $${plan.avgEntry}. Kyun: 15m demand zone touch + trigger candle closed above level.`
-      : `WAIT: Price mid-range me hai (p = ${rangePositionP}) ya setup confirm nahi hua. Chahiye: Valid demand zone touch ($${params.nearestSupport}) with closed candle trigger.`,
-    stopLossKahanAurKyun: plan
-      ? `SL: $${plan.stop.price} (${plan.stop.distancePts} pts / ${plan.stop.distanceAtr} ATR). Kyun: ${plan.stop.reason}`
-      : 'WAIT: No active SL until closed candle trigger occurs.',
-    tpsKahanAurKyun: plan
-      ? `TP1: $${plan.tps[0].price} (1:${plan.rrTp1} RR — Book 45% & SL to BE) | TP2: $${plan.tps[1].price} (1:${plan.rrTp2} RR — Book 30%) | TP3: $${plan.tps[2].price} (1:${plan.rrTp3} RR — Runner 25%).`
-      : 'WAIT: Targets computed from actual entry edge once active.',
-    kyunDirectionChain: whyResults.reasonsFor.join(' '),
-    dxyKyaKarSaktaHai: `DXY analysis: DXY abhi ${dxyCheck.dxyPrice} par ${dxyCheck.dxyTrend} trend me hai. ${dxyCheck.dxyCanGoDownHinglish} Gold aur DXY correlation -0.82 (Aligned). Invalidation DXY level: ${dxyCheck.invalidationDxyLevel}.`,
-    positionsKahanOpenHain: `Smart Money: Managed money net long 248.5k contracts (84th pct). Central banks +${positionsMap.centralBanks.netBuyingTrendTonnes}t monthly buy kar rahe hain. Retail crowd: 52% long (Balanced sentiment).`,
-    eventsFilter: `Agale 24h me 1 Tier-1 event scheduled hai. No trade 30m before Tier-1 releases. Friday weekend gap risk check: ${events.fridayWeekendRiskActive ? 'ACTIVE' : 'INACTIVE'}.`,
-    oppositeSideCase: whyResults.reasonsAgainst.join(' '),
-    invalidationAurRisks: plan ? plan.invalidation.join(' | ') : 'Idea invalidates if DXY surges above 104.25 or Real Yield crosses 2.15%.',
-    dataKiKami: 'CFTC COT carries 3-day reporting lag (Tuesday data released Friday night IST). Central bank data carries 20-day reporting lag.'
-  };
+  const dxyCheck = evaluateDxyCrossCheck(direction, dxyVal, dxyTrend, params.us10yRealYield ?? null);
+  const warnings: string[] = [];
+  if (isMidRange) warnings.push('MID_RANGE_NO_TRADE: Price in 43–57% equilibrium.');
+  if (isTier1Blackout) warnings.push('TIER_1_EVENT_BLACKOUT active.');
+  if (isSourceConflict) warnings.push('SOURCE_CONFLICT active.');
 
   return {
-    asOfIST: new Date().toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata' }) + ' IST',
+    asOfIST: new Date().toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata' }) + ' IST (What-If)',
+    evaluatedAtMs: Date.now(),
     asset: 'XAUUSD',
     currentPrice,
-    session: 'LONDON_OPEN',
+    change24hPct: null,
+    isLiveData: false,
+    feedHealth: 'SIMULATED',
+    dataSourceSummary: 'Manual What-If Simulator Inputs',
+    priceNote: 'What-If simulation values — toggle Live Feed for real XAUUSD spot & CFTC telemetry.',
+    tradingMode,
+    execTimeframe: '15M',
+    session: detectGoldTradingSession(),
     masterVerdict,
+    adrMetrics: {
+      adr14Pts: round2(rangeHigh - rangeLow),
+      todayRangePts: null,
+      todayHigh: null,
+      todayLow: null,
+      remainingRoomPts: null,
+      atr15m,
+      atr1h,
+      atr4h: round2(atr1h * 1.9),
+      captureTargetWindow: tradingMode === 'DAILY_70_80' ? '50–80 pts Daily' : '50–100+ pts Swing',
+    },
+    macroContext: {
+      mcxInrPer10g: null,
+      usdInrRate: null,
+      eurUsd: null,
+      usdJpy: null,
+      goldSilverRatio: null,
+      usTreasuryYieldPct: params.us10yRealYield ?? null,
+      sp500Price: null,
+      sp500ChangePct: null,
+      globalRegime: 'MIXED',
+    },
+    mtfStructure: [],
+    priceLadder: [
+      { price: params.nearestResistance, label: 'Simulated Resistance', tf: '1H', kind: 'SUPPLY', distancePts: round2(params.nearestResistance - currentPrice) },
+      { price: round2((rangeLow + rangeHigh) / 2), label: 'Mid-Range Equilibrium', tf: '1H', kind: 'EQUILIBRIUM', distancePts: round2((rangeLow + rangeHigh) / 2 - currentPrice) },
+      { price: currentPrice, label: 'Simulated Price', tf: '15M', kind: 'CURRENT', distancePts: 0 },
+      { price: params.nearestSupport, label: 'Simulated Support', tf: '1H', kind: 'DEMAND', distancePts: round2(params.nearestSupport - currentPrice) },
+    ],
+    armedLevels: {
+      longLevel: params.nearestSupport,
+      longCondition: `Close bounce above simulated support $${params.nearestSupport}`,
+      shortLevel: params.nearestResistance,
+      shortCondition: `Close rejection below simulated resistance $${params.nearestResistance}`,
+    },
     location: {
       htfBias,
+      rangeLow,
+      rangeHigh,
       rangePositionP,
       zoneGrade,
-      zone: {
-        low: params.nearestSupport,
-        high: params.nearestSupport + atr1h * 0.4,
-        types: ['1H Order Block', 'Weekly Open VWAP', '0.618 Fib Support'],
-        status: 'FRESH',
-        tf: '1H'
-      },
+      zone: { low: params.nearestSupport, high: round2(params.nearestSupport + atr15m), types: ['Simulated Zone'], status: 'FRESH', tf: '1H' },
       roomToOpposingR,
-      isMidRangeNoTrade: isMidRange
+      isMidRangeNoTrade: isMidRange,
     },
     setup: {
-      family: setupFamily,
+      family: 'G2_PULLBACK_CONTINUATION',
       direction,
-      trigger: {
-        tf: '15m',
-        condition: 'Closed candle rejection with volume >= 1.2x average and CVD delta support',
-        closedCandleConfirmed: direction !== 'WAIT'
-      }
+      trigger: { tf: '15M', condition: 'What-If Simulated Trigger', closedCandleConfirmed: masterVerdict === 'LONG' || masterVerdict === 'SHORT' },
     },
     plan,
-    why: whyResults,
+    why: {
+      longScore,
+      shortScore,
+      activeScore: Math.max(longScore, shortScore),
+      alignment: longScore >= 70 || shortScore >= 70 ? 'ALL_ALIGNED' : 'PARTIAL',
+      layers: {
+        L8_Technical_Location: {
+          name: '8. Simulated Location',
+          category: 'TECHNICAL',
+          score: isMidRange ? -1 : 1.5,
+          weight: 30,
+          weightedScore: isMidRange ? -15 : 22.5,
+          lean: direction === 'LONG' ? 'BULLISH' : direction === 'SHORT' ? 'BEARISH' : 'NEUTRAL',
+          factLabel: 'ESTIMATED',
+          source: 'What-If Inputs',
+          asOf: 'Simulation',
+          lag: 'Manual',
+          reasonSentenceHinglish: `Simulated price $${currentPrice} (Range p = ${rangePositionP}).`,
+        },
+      },
+      reasonsFor: [`Simulated SQ Long: ${longScore}, Short: ${shortScore}`],
+      reasonsAgainst: isMidRange ? ['Price mid-range equilibrium me hai'] : [],
+      whatCouldGoWrong: ['Switch back to Live Auto Feed before making any real market judgment.'],
+    },
     dxyCheck,
-    positionsMap,
-    events,
-    confidence: whyResults.alignment === 'ALL_ALIGNED' ? 'HIGH' : whyResults.alignment === 'PARTIAL' ? 'MEDIUM' : 'LOW',
-    confidenceBasis: 'unproven (n=0)',
-    hinglishReportSections,
+    positionsMap: {
+      cot: {
+        status: 'UNAVAILABLE',
+        managedMoneyNetContracts: null,
+        managedMoneyWowDelta: null,
+        managedMoneyPercentile3y: params.cotPercentile ?? null,
+        swapDealersNetContracts: null,
+        openInterestTotal: null,
+        dataDate: 'Simulation',
+        lag: 'Manual',
+        label: 'ESTIMATED',
+        source: 'What-If Slider',
+      },
+      etf: { status: 'UNAVAILABLE', gldTonnesChange7d: null, totalVaultTonnes: null, weeklyFlowUsd: null, note: 'Unavailable in What-If mode', label: 'UNAVAILABLE' },
+      options: { status: 'UNAVAILABLE', putCallRatio: null, maxPainLevel: null, bigStrikes: [], note: 'Unavailable in What-If mode', label: 'UNAVAILABLE' },
+      bankViews: [],
+      crowd: { status: 'UNAVAILABLE', retailLongPct: params.retailLongPct ?? null, percentile: null, venue: 'What-If', trapZones: [], label: 'ESTIMATED' },
+      centralBanks: { status: 'UNAVAILABLE', netBuyingTrendTonnes: null, topFacts: [], label: 'UNAVAILABLE' },
+    },
+    liveNews: { status: 'UNAVAILABLE', source: 'What-If Mode', headlines: [] },
+    events: {
+      next24h: [],
+      noTradeWindows: ['What-If Mode active — live feeds paused'],
+      fridayWeekendRiskActive: false,
+      blackoutActive: isTier1Blackout,
+      blackoutLabel: isTier1Blackout ? 'Manual Simulated Blackout' : null,
+    },
+    walkForwardProof: null,
+    confidence: 'LOW',
+    confidenceBasis: 'unproven (n=0 — What-If)',
+    hinglishReportSections: {
+      bottomLine: `[WHAT-IF] ${masterVerdict} | Spot $${currentPrice} | SQ Long ${longScore} / Short ${shortScore}`,
+      entryKahanAurKyun: plan ? `Entry $${plan.avgEntry}` : `WAIT (p = ${rangePositionP})`,
+      stopLossKahanAurKyun: plan ? `SL $${plan.stop.price}` : 'WAIT',
+      tpsKahanAurKyun: plan ? `TP1 $${plan.tps[0].price} / TP2 $${plan.tps[1].price} / TP3 $${plan.tps[2].price}` : 'WAIT',
+      kyunDirectionChain: 'What-If simulation output.',
+      dxyKyaKarSaktaHai: dxyCheck.dxyCanGoDownHinglish,
+      positionsKahanOpenHain: 'Use Live Auto Mode for real CFTC COT.',
+      eventsFilter: isTier1Blackout ? 'Simulated Blackout' : 'Clear',
+      oppositeSideCase: 'Switch to Live Mode for full opposite-side proof.',
+      invalidationAurRisks: plan ? plan.invalidation.join(' | ') : 'Mid-range chop',
+      dataKiKami: 'Simulation values active.',
+    },
     warnings,
-    missingData,
-    disclaimer: 'Institutional research intelligence tool. Not financial investment advice. Leveraged Gold CFDs carry substantial risk.'
+    missingData: ['Simulated What-If inputs active'],
+    disclaimer: 'What-If Simulation Mode — toggle Live Auto Feed for verified market data.',
   };
 }

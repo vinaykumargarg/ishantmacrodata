@@ -2108,7 +2108,7 @@ export async function fetchAssetFundamentalsSnapshot(
     let fundamentalBias: MarketFundamentalsSnapshot['fundamentalBias'] = 'NEUTRAL';
     if (
       (marketCapChange24hPct !== null && marketCapChange24hPct >= 1.0 && (volumeToMcapPct ?? 0) >= 2.0) ||
-      (macro.usdtDomChange24hPct !== null && macro.usdtDomChange24hPct <= -0.5)
+      (typeof macro.usdtDomChange24hPct === 'number' && macro.usdtDomChange24hPct <= -0.5)
     ) {
       fundamentalBias = 'BULLISH';
     } else if (
@@ -2565,7 +2565,7 @@ export function subscribeLiveMarketStream(
               } else {
                 onUpdate({
                   symbol,
-                  price: last,
+                  price: rawLast,
                   change24hPct: Number(chg.toFixed(2)),
                   high24h: parseFloat(d.h) || undefined,
                   low24h: parseFloat(d.l) || undefined,

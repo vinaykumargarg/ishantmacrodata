@@ -19,6 +19,11 @@ import {
   MultiTimeframeBundle,
   OhlcCandle,
 } from '../types';
+import {
+  buildLiveGoldReasonOutput,
+  calculatePositionSize,
+  LiveCftcGoldCot,
+} from '../../deeeprGoldEntryReasonEngine';
 
 function assertEqual<T>(actual: T, expected: T, message?: string): void {
   if (actual !== expected) {
@@ -539,10 +544,10 @@ export function runDeeepr2RegressionSuite(): { passed: number; failed: string[] 
     };
     const smc = analyzeMultiTimeframeSmc(enrichedBundle);
     const flow = analyzeOrderFlow(enrichedBundle, smc);
-    const dec = evaluateFourLaneDecision(enrichedBundle, smc, flow, null, mockNews);
+    const dec = evaluateFourLaneDecision(enrichedBundle, smc, flow, mockNews);
 
-    assert.ok(dec.globalWorld && dec.globalWorld.sources.length >= 2, 'GlobalWorld context must populate sources');
-    assert.ok(dec.globalWorld.riskRegime !== 'UNAVAILABLE', 'GlobalWorld riskRegime should evaluate');
+    assert.ok(Boolean(dec.globalWorld && dec.globalWorld.sources.length >= 2), 'GlobalWorld context must populate sources');
+    assert.ok(dec.globalWorld !== undefined && dec.globalWorld !== null && dec.globalWorld.riskRegime !== 'UNAVAILABLE', 'GlobalWorld riskRegime should evaluate');
     assert.ok(Boolean(dec.plan.logicBreakdown?.technicalSummaryHinglish), 'Technical pillar reason required');
     assert.ok(Boolean(dec.plan.logicBreakdown?.fundamentalReason), 'Fundamental pillar reason required');
     assert.ok(Boolean(dec.plan.logicBreakdown?.microReason), 'Micro pillar reason required');
@@ -596,7 +601,8 @@ export function runDeeepr2RegressionSuite(): { passed: number; failed: string[] 
   // Test 11: Zone Touch Without Closed Trigger Produces ARMED-LONG (Wait-For-Trigger Consistency)
   check('11. Location-Valid Pending Trigger Transitions Cleanly to ARMED-LONG', () => {
     const upBundle = buildScenarioBundle('BTCUSDT', 'UP');
-    const base15 = upBundle.candlesByTf['15M'].closedCandles.slice(0, -7);
+    const tf15Orig = upBundle.candlesByTf['15M']!;
+    const base15 = tf15Orig.closedCandles.slice(0, -7);
     let cursor = base15[base15.length - 1].close;
     let cursorTime = base15[base15.length - 1].time;
 
@@ -638,7 +644,7 @@ export function runDeeepr2RegressionSuite(): { passed: number; failed: string[] 
       },
       candlesByTf: {
         ...upBundle.candlesByTf,
-        '15M': buildTimeframeCandles('BTCUSDT', '15M', combined15, upBundle.candlesByTf['15M'].meta, nowSec * 1000),
+        '15M': buildTimeframeCandles('BTCUSDT', '15M', combined15, tf15Orig.meta, nowSec * 1000),
       },
     };
     const smc = analyzeMultiTimeframeSmc(armedBundle);
@@ -650,6 +656,72 @@ export function runDeeepr2RegressionSuite(): { passed: number; failed: string[] 
       'ARMED-LONG',
       `Expected ARMED-LONG at OB touch, got ${dec.armedState} (locValid=${dec.plan.locationValid}, missing=${dec.plan.missingConditions.join(' | ')})`
     );
+  });
+
+  // Test 12: Live Gold Entry & Reason Engine v2 (Daily 70-80 Pt & Swing 50-100 Pt Modes + Live CFTC COT + Zero Hardcoded 2720)
+  check('12. Live Gold Entry Engine Modes, Dynamic Ladder & Honest Unavailable Disclosure', () => {
+    const goldBase = buildScenarioBundle('XAUUSD', 'UP');
+    const goldSmc = analyzeMultiTimeframeSmc(goldBase);
+    const goldFlow = analyzeOrderFlow(goldBase, goldSmc);
+    const goldDec = evaluateFourLaneDecision(goldBase, goldSmc, goldFlow, null);
+    const mockCot: LiveCftcGoldCot = {
+      status: 'LIVE',
+      source: 'CFTC COMEX Gold #088691',
+      reportDate: '2026-11-17',
+      reportWeekLabel: '2026 Report Week 46',
+      managedMoneyLong: 121994,
+      managedMoneyShort: 19052,
+      managedMoneyNet: 102942,
+      managedMoneyWowDelta: -9399,
+      percentile3y: 21,
+      weeksSampled: 156,
+      swapDealersNet: -189159,
+      openInterest: 407834,
+      nonReportableLongPct: 71,
+      fetchedAtMs: Date.now(),
+    };
+
+    const dailyOut = buildLiveGoldReasonOutput({
+      bundle: goldBase,
+      smc: goldSmc,
+      flow: goldFlow,
+      masterDecision: goldDec,
+      cftcCot: mockCot,
+      newsDigest: null,
+      tradingMode: 'DAILY_70_80',
+      accountBalanceUsd: 10000,
+      riskPct: 1,
+    });
+    assert.ok(dailyOut.currentPrice > 5000, 'Must use bundle spot price, not hardcoded 2720');
+    assert.equal(dailyOut.positionsMap.cot.status, 'LIVE');
+    assert.equal(dailyOut.positionsMap.cot.managedMoneyNetContracts, 102942);
+    assert.equal(dailyOut.positionsMap.etf.status, 'UNAVAILABLE');
+    assert.equal(dailyOut.positionsMap.etf.totalVaultTonnes, null, 'Unavailable ETF must be null, never fake tonnes');
+    assert.ok(dailyOut.priceLadder.some((l) => l.kind === 'CURRENT'), 'Dynamic price ladder must contain live spot');
+
+    const swingOut = buildLiveGoldReasonOutput({
+      bundle: goldBase,
+      smc: goldSmc,
+      flow: goldFlow,
+      masterDecision: goldDec,
+      cftcCot: mockCot,
+      newsDigest: null,
+      tradingMode: 'SWING_50_100',
+      accountBalanceUsd: 10000,
+      riskPct: 1,
+    });
+    assert.equal(swingOut.tradingMode, 'SWING_50_100');
+    if (dailyOut.plan && swingOut.plan) {
+      assert.ok(
+        swingOut.plan.tps[2].distancePts >= dailyOut.plan.tps[2].distancePts,
+        'Swing 50-100 mode TP3 span should match or exceed intraday Daily 70-80 mode'
+      );
+      assert.ok(swingOut.plan.rrTp2 >= 2.0, `Expected TP2 R:R >= 2.0, got ${swingOut.plan.rrTp2}`);
+    }
+
+    const pos = calculatePositionSize(10000, 1, 20, 3668.5);
+    assert.equal(pos.lotSize, 0.05);
+    assert.equal(pos.contractValueUsd, 18343, 'Notional contract value must use live spot price (not 2700)');
   });
 
   return { passed, failed: failures };
