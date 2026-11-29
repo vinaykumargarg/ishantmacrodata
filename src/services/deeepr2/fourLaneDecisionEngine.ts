@@ -669,6 +669,7 @@ function evaluateCandidateSide(
   optimalEntry: number | null;
   worstEdgeEntry: number | null;
   stopLoss: number | null;
+  stopWidthOk: boolean;
   tp1: number | null;
   tp2: number | null;
   tp3: number | null;
@@ -721,32 +722,59 @@ function evaluateCandidateSide(
           .filter((z) => z.upper <= currentPrice - 0.35 * atr14)
           .sort((a, b) => b.upper - a.upper)[0] ?? null;
 
-  // 1. Check Direction Permission (1D -> 4H hierarchy)
+  // 1. Check Direction Permission (Strict 1D -> 4H -> 1H Institutional Hierarchy)
+  const bearStructureCount =
+    (smc.dailyContext.includes('BEARISH') ? 1 : 0) +
+    (smc.bias4H === 'BEARISH' ? 1 : 0) +
+    (smc.setup1H === 'BEARISH' ? 1 : 0);
+  const bullStructureCount =
+    (smc.dailyContext.includes('BULLISH') ? 1 : 0) +
+    (smc.bias4H === 'BULLISH' ? 1 : 0) +
+    (smc.setup1H === 'BULLISH' ? 1 : 0);
+
   const isMarketFalling =
-    smc.dailyContext === 'STRONG_BEARISH' ||
-    smc.dailyContext === 'BEARISH' ||
-    smc.bias4H === 'BEARISH' ||
-    smc.setup1H === 'BEARISH';
+    smc.htfAllowedDirection === 'SHORT' ||
+    bearStructureCount >= 2 ||
+    (smc.dailyContext === 'STRONG_BEARISH' && smc.setup1H === 'BEARISH');
+  const isMarketRising =
+    smc.htfAllowedDirection === 'LONG' ||
+    bullStructureCount >= 2 ||
+    (smc.dailyContext === 'STRONG_BULLISH' && smc.setup1H === 'BULLISH');
 
   let directionAllowed = false;
   if (side === 'LONG') {
     if (isMarketFalling) {
-      // In falling market, standard long is strictly disallowed (no catching falling knives)
       directionAllowed = false;
-    } else {
-      directionAllowed =
-        smc.htfAllowedDirection === 'LONG' ||
-        (smc.htfAllowedDirection === 'BOTH_EDGES_ONLY' && (pd ? pd.positionRatioP <= 0.45 : true));
+    } else if (smc.htfAllowedDirection === 'LONG') {
+      directionAllowed = true;
+    } else if (smc.htfAllowedDirection === 'BOTH_EDGES_ONLY') {
+      // Edge-only long in genuine range requires discount location (p <= 0.42)
+      directionAllowed = pd ? pd.positionRatioP <= 0.42 : false;
     }
   } else {
-    directionAllowed =
-      smc.htfAllowedDirection === 'SHORT' ||
-      (smc.htfAllowedDirection === 'BOTH_EDGES_ONLY' && (pd ? pd.positionRatioP >= 0.55 : true)) ||
-      isMarketFalling;
+    if (isMarketRising) {
+      directionAllowed = false;
+    } else if (smc.htfAllowedDirection === 'SHORT') {
+      directionAllowed = true;
+    } else if (smc.htfAllowedDirection === 'BOTH_EDGES_ONLY') {
+      // Edge-only short in genuine range requires premium location (p >= 0.58)
+      directionAllowed = pd ? pd.positionRatioP >= 0.58 : false;
+    }
   }
 
-  // Counter-trend allowance: needs sweep-reclaim + CHoCH/MSS + divergence
+  // Counter-trend A+ Reversal allowance: NEVER trigger off noisy 15M/5M ticks alone.
+  // Requires 1H or 4H CHoCH/MSS + Sweep Reclaim + supporting Order Flow absorption.
+  const htfEvents = [
+    ...(smc.byTimeframe['1H']?.events.slice(-3) ?? []),
+    ...(smc.byTimeframe['4H']?.events.slice(-2) ?? []),
+  ];
   const recentExecEvents = execSmc?.events.slice(-4) ?? [];
+  const hasStrongHtfReversal = htfEvents.some(
+    (e) =>
+      (e.type === 'CHoCH' || e.type === 'MSS') &&
+      ((side === 'LONG' && e.direction === 'BULLISH') ||
+        (side === 'SHORT' && e.direction === 'BEARISH'))
+  );
   const hasCounterChochMss = recentExecEvents.some(
     (e) =>
       (e.type === 'CHoCH' || e.type === 'MSS') &&
@@ -760,29 +788,41 @@ function evaluateCandidateSide(
       ? smc.activeLiquiditySweep
       : null;
 
+  const flowSupportsReversal =
+    orderFlow.overallBias === 'NEUTRAL' ||
+    (side === 'LONG' && orderFlow.overallBias === 'BULLISH') ||
+    (side === 'SHORT' && orderFlow.overallBias === 'BEARISH');
+
   if (!directionAllowed) {
-    if (hasCounterChochMss && matchingSweep) {
+    if (hasStrongHtfReversal && hasCounterChochMss && matchingSweep && flowSupportsReversal) {
       directionAllowed = true;
-      keyDrivers.push(`Counter-HTF A+ Reversal allowed: ${matchingSweep.type} sweep + ${execSmc?.tf} CHoCH/MSS`);
+      keyDrivers.push(
+        `A+ Structural Reversal Proof: ${matchingSweep.type} sweep + 1H/4H CHoCH/MSS + Order Flow support`
+      );
     } else {
       missingConditions.push(
         side === 'LONG' && isMarketFalling
-          ? `FALLING MARKET VETO: 1D (${smc.dailyContext}) / 4H (${smc.bias4H}) is Bearish. Longs strictly forbidden until confirmed SSL sweep + CHoCH.`
-          : `HTF 1D (${smc.dailyContext}) / 4H (${smc.bias4H}) opposes ${side} without sweep+MSS proof`
+          ? `FALLING MARKET VETO: 1D (${smc.dailyContext}), 4H (${smc.bias4H}), 1H (${smc.setup1H}) bearish hai — Long lena mana hai jab tak 1H CHoCH + SSL Sweep confirm na ho.`
+          : side === 'SHORT' && isMarketRising
+            ? `RISING MARKET VETO: 1D (${smc.dailyContext}), 4H (${smc.bias4H}), 1H (${smc.setup1H}) bullish hai — Counter-trend Short mana hai.`
+            : `HTF 1D (${smc.dailyContext}) / 4H (${smc.bias4H}) opposes ${side} (range edge required)`
       );
     }
   } else {
-    keyDrivers.push(`HTF aligned: 1D ${smc.dailyContext}, 4H ${smc.bias4H}`);
+    keyDrivers.push(`HTF Structure Aligned: 1D ${smc.dailyContext}, 4H ${smc.bias4H}, 1H ${smc.setup1H}`);
   }
 
-  // 2. Location Validation (L1 Retest, L2 Breakout-Retest, L3 Sweep-Reclaim)
+  // 2. Location Validation (Strict L1 Retest, L2 Breakout-Retest, L3 Sweep-Reclaim — NO Mid-Range Junk)
   let locationValid = false;
   let locationType: TradePlan['locationType'] = 'NONE';
   let distanceFromZoneAtr: number | null = null;
   let isChasing = false;
   let entryMethod: EntryMethodType = 'NONE';
 
-  const inMidRangeChop = pd !== null && pd.positionRatioP > 0.43 && pd.positionRatioP < 0.57;
+  const inMidRangeChop = pd !== null && pd.positionRatioP > 0.42 && pd.positionRatioP < 0.58;
+  const trendAligned =
+    (side === 'LONG' && (smc.htfAllowedDirection === 'LONG' || smc.bias4H === 'BULLISH')) ||
+    (side === 'SHORT' && (smc.htfAllowedDirection === 'SHORT' || smc.bias4H === 'BEARISH'));
 
   if (targetZone) {
     const rawDist =
@@ -797,30 +837,28 @@ function evaluateCandidateSide(
 
     const recentZoneTouchConfirmed =
       side === 'LONG'
-        ? (prevClosed.low <= targetZone.upper + 0.2 * atr14 &&
+        ? (prevClosed.low <= targetZone.upper + 0.25 * atr14 &&
             prevClosed.high >= targetZone.lower) ||
-          (lastClosed.low <= targetZone.upper + 0.2 * atr14 &&
+          (lastClosed.low <= targetZone.upper + 0.25 * atr14 &&
             lastClosed.high >= targetZone.lower)
-        : (prevClosed.high >= targetZone.lower - 0.2 * atr14 &&
+        : (prevClosed.high >= targetZone.lower - 0.25 * atr14 &&
             prevClosed.low <= targetZone.upper) ||
-          (lastClosed.high >= targetZone.lower - 0.2 * atr14 &&
+          (lastClosed.high >= targetZone.lower - 0.25 * atr14 &&
             lastClosed.low <= targetZone.upper);
 
-    const trendAligned =
-      (side === 'LONG' && smc.bias4H === 'BULLISH') ||
-      (side === 'SHORT' && smc.bias4H === 'BEARISH');
-    const longCutoff = trendAligned ? 0.68 : 0.44;
-    const shortCutoff = trendAligned ? 0.32 : 0.56;
+    // Mid-range chop only allowed if strictly trend-aligned with HTF pullback OR active liquidity sweep;
+    // never enter random range mid-zone!
+    const longCutoff = trendAligned ? 0.62 : 0.42;
+    const shortCutoff = trendAligned ? 0.38 : 0.58;
 
     const rangeCheck =
       pd === null ||
-      recentZoneTouchConfirmed ||
-      distanceFromZoneAtr <= 0.35 ||
+      matchingSweep !== null ||
       (side === 'LONG' ? pd.positionRatioP <= longCutoff : pd.positionRatioP >= shortCutoff) ||
-      matchingSweep !== null;
+      (trendAligned && recentZoneTouchConfirmed && !inMidRangeChop);
 
     if (
-      (distanceFromZoneAtr <= 0.45 || (recentZoneTouchConfirmed && distanceFromZoneAtr <= 1.65)) &&
+      (distanceFromZoneAtr <= 0.45 || (recentZoneTouchConfirmed && distanceFromZoneAtr <= 1.25)) &&
       rangeCheck
     ) {
       locationValid = true;
@@ -832,16 +870,16 @@ function evaluateCandidateSide(
             ? 'CONFIRMATION_ENTRY'
             : 'RETEST_ENTRY';
       keyDrivers.push(
-        `Location L1 valid at ${targetZone.label} [${roundToAssetTick(targetZone.lower, sym)} - ${roundToAssetTick(targetZone.upper, sym)}] (Score ${targetZone.strength}/100)`
+        `Valid Entry Location (L1): ${targetZone.label} [${roundToAssetTick(targetZone.lower, sym)} - ${roundToAssetTick(targetZone.upper, sym)}] (Strength ${targetZone.strength}/100)`
       );
     } else if (distanceFromZoneAtr > regime.chasingThresholdAtr) {
       isChasing = true;
       missingConditions.push(
-        `Price is ${distanceFromZoneAtr} ATR away from ${targetZone.label} (chasing limit <= ${regime.chasingThresholdAtr} ATR)`
+        `Price is ${distanceFromZoneAtr} ATR away from ${targetZone.label} (wait for pullback — no chasing)`
       );
-    } else if (!rangeCheck && inMidRangeChop) {
+    } else if (inMidRangeChop) {
       missingConditions.push(
-        `Mid-range Equilibrium NO-TRADE zone (p=${(pd!.positionRatioP * 100).toFixed(0)}%; wait for discount/premium)`
+        `Mid-Range Equilibrium NO-TRADE ZONE (p=${(pd!.positionRatioP * 100).toFixed(0)}%; wait for Discount <= 42% or Premium >= 58%)`
       );
     } else {
       missingConditions.push(
@@ -941,29 +979,41 @@ function evaluateCandidateSide(
       : Math.max(currentPrice, targetZone ? targetZone.midpoint : currentPrice),
     sym
   );
-  // Conservative R:R calculation uses worst edge or live price (R27)
+  // Conservative R:R calculation uses worst edge of planned entry zone (R27):
+  // If actively entering at market (locationValid), factor current live slippage edge; if waiting pullback, use planned limit zone edge!
   const worstEdgeEntry = roundToAssetTick(
-    side === 'LONG'
-      ? Math.max(currentPrice, entryZoneHigh)
-      : Math.min(currentPrice, entryZoneLow),
+    locationValid
+      ? side === 'LONG'
+        ? Math.max(currentPrice, entryZoneHigh)
+        : Math.min(currentPrice, entryZoneLow)
+      : side === 'LONG'
+        ? entryZoneHigh
+        : entryZoneLow,
     sym
   );
 
-  const slBuffer = Math.max(spec.tickSize * 2, 0.35 * atr14 * (regime.slAtrMultiplier / 1.5));
-  const stopLoss = roundToAssetTick(
+  // Institutional SL placed strictly beyond zone extreme + volatility buffer (prevents noisy wick sweeps)
+  const slBuffer = Math.max(spec.tickSize * 4, 0.55 * atr14 * (regime.slAtrMultiplier / 1.5));
+  const rawStructuralSl =
     side === 'LONG'
-      ? (targetZone ? Math.min(targetZone.lower, lastClosed.low) : lastClosed.low) - slBuffer
-      : (targetZone ? Math.max(targetZone.upper, lastClosed.high) : lastClosed.high) + slBuffer,
-    sym
-  );
+      ? (targetZone ? (locationValid ? Math.min(targetZone.lower, lastClosed.low) : targetZone.lower) : lastClosed.low) - slBuffer
+      : (targetZone ? (locationValid ? Math.max(targetZone.upper, lastClosed.high) : targetZone.upper) : lastClosed.high) + slBuffer;
 
+  // Enforce a sensible minimum 1.1x ATR risk distance so micro-noise doesn't trigger premature stop-outs
+  const minRiskFloor = 1.1 * atr14;
+  const boundedSl =
+    side === 'LONG'
+      ? Math.min(rawStructuralSl, worstEdgeEntry - minRiskFloor)
+      : Math.max(rawStructuralSl, worstEdgeEntry + minRiskFloor);
+
+  const stopLoss = roundToAssetTick(boundedSl, sym);
   const riskPts = Math.abs(worstEdgeEntry - stopLoss);
   const stopWidthOk = riskPts > 0 && riskPts <= 3.0 * atr14;
   if (!stopWidthOk && riskPts > 3.0 * atr14) {
     missingConditions.push(`Structural SL too wide (${(riskPts / atr14).toFixed(2)} ATR > 3.0 ATR cap)`);
   }
 
-  // Structural TP anchors from pools/zones/VP with real R multiples
+  // Strictly staggered structural TP anchors (never collapse TP1 == TP2!)
   const candidateTargets = [
     ...(execSmc?.liquidityPools ?? []).map((p) => p.price),
     ...(smc.byTimeframe['1H']?.liquidityPools ?? []).map((p) => p.price),
@@ -971,27 +1021,28 @@ function evaluateCandidateSide(
     ...(opposingZone ? [side === 'LONG' ? opposingZone.lower : opposingZone.upper] : []),
   ]
     .filter((lvl) =>
-      side === 'LONG' ? lvl > worstEdgeEntry + 0.9 * riskPts : lvl < worstEdgeEntry - 0.9 * riskPts
+      side === 'LONG' ? lvl > worstEdgeEntry + 1.1 * riskPts : lvl < worstEdgeEntry - 1.1 * riskPts
     )
     .sort((a, b) => (side === 'LONG' ? a - b : b - a));
 
   const tp1Raw =
     candidateTargets.find((lvl) =>
-      side === 'LONG' ? lvl >= worstEdgeEntry + 1.0 * riskPts : lvl <= worstEdgeEntry - 1.0 * riskPts
-    ) ?? (side === 'LONG' ? worstEdgeEntry + 1.2 * riskPts : worstEdgeEntry - 1.2 * riskPts);
+      side === 'LONG' ? lvl >= worstEdgeEntry + 1.2 * riskPts : lvl <= worstEdgeEntry - 1.2 * riskPts
+    ) ?? (side === 'LONG' ? worstEdgeEntry + 1.35 * riskPts : worstEdgeEntry - 1.35 * riskPts);
 
+  const tp1ActualR = riskPts > 0 ? Math.abs(tp1Raw - worstEdgeEntry) / riskPts : 1.35;
+  const tp2MinR = Math.max(regime.minRRRequired, tp1ActualR + 0.8);
   const tp2Raw =
     candidateTargets.find((lvl) =>
-      side === 'LONG' ? lvl >= worstEdgeEntry + regime.minRRRequired * riskPts : lvl <= worstEdgeEntry - regime.minRRRequired * riskPts
-    ) ??
-    (side === 'LONG'
-      ? worstEdgeEntry + Math.max(regime.minRRRequired, 2.1) * riskPts
-      : worstEdgeEntry - Math.max(regime.minRRRequired, 2.1) * riskPts);
+      side === 'LONG' ? lvl >= worstEdgeEntry + tp2MinR * riskPts : lvl <= worstEdgeEntry - tp2MinR * riskPts
+    ) ?? (side === 'LONG' ? worstEdgeEntry + tp2MinR * riskPts : worstEdgeEntry - tp2MinR * riskPts);
 
+  const tp2ActualR = riskPts > 0 ? Math.abs(tp2Raw - worstEdgeEntry) / riskPts : tp2MinR;
+  const tp3MinR = Math.max(3.2, tp2ActualR + 1.0);
   const tp3Raw =
     candidateTargets.find((lvl) =>
-      side === 'LONG' ? lvl >= worstEdgeEntry + 3.0 * riskPts : lvl <= worstEdgeEntry - 3.0 * riskPts
-    ) ?? (side === 'LONG' ? worstEdgeEntry + 3.2 * riskPts : worstEdgeEntry - 3.2 * riskPts);
+      side === 'LONG' ? lvl >= worstEdgeEntry + tp3MinR * riskPts : lvl <= worstEdgeEntry - tp3MinR * riskPts
+    ) ?? (side === 'LONG' ? worstEdgeEntry + tp3MinR * riskPts : worstEdgeEntry - tp3MinR * riskPts);
 
   const tp1 = roundToAssetTick(tp1Raw, sym);
   const tp2 = roundToAssetTick(tp2Raw, sym);
@@ -1089,6 +1140,7 @@ function evaluateCandidateSide(
     optimalEntry,
     worstEdgeEntry,
     stopLoss,
+    stopWidthOk,
     tp1,
     tp2,
     tp3,
@@ -1216,36 +1268,50 @@ export function evaluateFourLaneDecision(
     atr14
   );
 
-  const isMarketFalling =
-    smc.dailyContext === 'STRONG_BEARISH' ||
-    smc.dailyContext === 'BEARISH' ||
-    smc.bias4H === 'BEARISH' ||
-    smc.htfAllowedDirection === 'SHORT';
+  const bearCount =
+    (smc.dailyContext.includes('BEARISH') ? 1 : 0) +
+    (smc.bias4H === 'BEARISH' ? 1 : 0) +
+    (smc.setup1H === 'BEARISH' ? 1 : 0);
+  const bullCount =
+    (smc.dailyContext.includes('BULLISH') ? 1 : 0) +
+    (smc.bias4H === 'BULLISH' ? 1 : 0) +
+    (smc.setup1H === 'BULLISH' ? 1 : 0);
 
-  // In a falling market, institutional priority is strictly SHORT (or WAIT for pullback).
-  // Long candidate is never prioritized unless its reversal trigger is fully confirmed.
+  const isMarketFalling = smc.htfAllowedDirection === 'SHORT' || bearCount >= 2;
+  const isMarketRising = smc.htfAllowedDirection === 'LONG' || bullCount >= 2;
+
+  // Deterministic Primary Direction Selection (prevents noisy flip-flops across small score changes)
   let primarySide: 'LONG' | 'SHORT';
-  if (isMarketFalling && !longSide.triggerConfirmed) {
+  if (isMarketFalling && !longSide.directionAllowed) {
     primarySide = 'SHORT';
-  } else if (
-    (smc.dailyContext.includes('BULLISH') || smc.bias4H === 'BULLISH') &&
-    !shortSide.triggerConfirmed
-  ) {
+  } else if (isMarketRising && !shortSide.directionAllowed) {
     primarySide = 'LONG';
+  } else if (longSide.qualityScore !== shortSide.qualityScore) {
+    primarySide = longSide.qualityScore > shortSide.qualityScore ? 'LONG' : 'SHORT';
   } else {
-    primarySide = longSide.qualityScore >= shortSide.qualityScore ? 'LONG' : 'SHORT';
+    // On exact score tie, strictly follow 1D -> 4H institutional bias rather than arbitrary bias
+    primarySide = isMarketFalling ? 'SHORT' : smc.bias4H === 'BEARISH' ? 'SHORT' : 'LONG';
   }
+
   const cand = primarySide === 'LONG' ? longSide : shortSide;
+  const oppCand = primarySide === 'LONG' ? shortSide : longSide;
+
+  // Intermarket Hard Veto Gate
+  const macroBlocksLong = primarySide === 'LONG' && intermarket.macroPermission === 'VETO_LONG';
+  const macroBlocksShort = primarySide === 'SHORT' && intermarket.macroPermission === 'VETO_SHORT';
 
   let finalVerdict: VerdictDirection = 'WAIT';
   const allMissing = [...cand.missingConditions];
 
   if (vetoLane?.vetoActive) {
     allMissing.unshift(`BLACKOUT VETO: ${vetoLane.vetoReason}`);
+  } else if (macroBlocksLong || macroBlocksShort) {
+    allMissing.unshift(`MACRO VETO (${intermarket.referenceIndexName}): ${intermarket.hinglishSummary}`);
   } else if (
     cand.directionAllowed &&
     cand.locationValid &&
     cand.triggerConfirmed &&
+    cand.stopWidthOk &&
     !cand.isChasing &&
     (cand.rrTp2 ?? 0) >= regime.minRRRequired &&
     (cand.opposingRoomR === null || cand.opposingRoomR >= 1.35) &&
@@ -1255,7 +1321,7 @@ export function evaluateFourLaneDecision(
   }
 
   // Determine Setup Grade & Calibrated Confidence (R30)
-  const sq = Math.max(longSide.qualityScore, shortSide.qualityScore);
+  const sq = cand.qualityScore;
   let setupGrade: TradePlan['setupGrade'] = 'WAIT';
   if (finalVerdict !== 'WAIT') {
     if (sq >= 82) setupGrade = 'A+';
@@ -1280,20 +1346,56 @@ export function evaluateFourLaneDecision(
   }
 
   const lastBarTime = execCandles[execCandles.length - 1]?.time ?? null;
+  const spec = DEEEPR_ASSET_SPECS[bundle.symbol];
   const stopDistPts =
     cand.worstEdgeEntry !== null && cand.stopLoss !== null
-      ? Number(Math.abs(cand.worstEdgeEntry - cand.stopLoss).toFixed(DEEEPR_ASSET_SPECS[bundle.symbol].decimals))
+      ? Number(Math.abs(cand.worstEdgeEntry - cand.stopLoss).toFixed(spec.decimals))
       : null;
 
   const targetZoneObj =
     primarySide === 'LONG' ? smc.nearestValidDemand : smc.nearestValidSupply;
 
+  const execSmc = smc.byTimeframe[bundle.activeTimeframe] ?? smc.byTimeframe['1H'];
+  const pdPct = execSmc?.premiumDiscount ? `${(execSmc.premiumDiscount.positionRatioP * 100).toFixed(0)}%` : '—';
+
   const reasoningText =
     finalVerdict !== 'WAIT'
-      ? `${finalVerdict} confirmed (${setupGrade}, SQ ${sq}/100) in ${regime.label}: ${cand.keyDrivers.join(' • ')}. Intermarket: ${intermarket.hinglishSummary} SL ${cand.stopLoss}, TP1 ${cand.tp1} (${cand.rrTp1}R), TP2 ${cand.tp2} (${cand.rrTp2}R).`
-      : isMarketFalling && primarySide === 'SHORT' && !cand.locationValid
-        ? `HOLDING WAIT (SQ ${sq}/100): Market in Bearish Downtrend (Lower Lows). Longs are strictly forbidden. Waiting for pullback into Supply OB / Retest zone [${cand.entryZoneLow ?? '—'} - ${cand.entryZoneHigh ?? '—'}] for confirmed SHORT. ${intermarket.hinglishSummary}`
-        : `HOLDING WAIT (SQ ${sq}/100, Regime: ${regime.label}). Nearest ${primarySide} zone: ${targetZoneObj?.label ?? 'None'}. Missing: ${allMissing.slice(0, 3).join(' | ') || 'Confirming closed-candle trigger'}. ${intermarket.hinglishSummary}`;
+      ? `${finalVerdict} CONFIRMED (${setupGrade}, Score ${sq}/100) in ${regime.label}: ${cand.keyDrivers.join(' • ')}. ${intermarket.hinglishSummary} Entry [${cand.entryZoneLow} – ${cand.entryZoneHigh}], SL ${cand.stopLoss}, TP1 ${cand.tp1} (${cand.rrTp1}R), TP2 ${cand.tp2} (${cand.rrTp2}R).`
+      : isMarketFalling && primarySide === 'SHORT'
+        ? `WAIT (Bearish Bias Active, Short Readiness ${sq}/100): Market 1D (${smc.dailyContext}) / 1H (${smc.setup1H}) downtrend me hai — Longs strictly blocked. ${cand.locationValid ? 'Supply zone touched, closed candle confirmation ka intezaar hai.' : `Pullback ka intezaar Supply zone [${cand.entryZoneLow ?? '—'} – ${cand.entryZoneHigh ?? '—'}] par aane ke baad hi SHORT entry milegi.`} ${intermarket.hinglishSummary}`
+        : isMarketRising && primarySide === 'LONG'
+          ? `WAIT (Bullish Bias Active, Long Readiness ${sq}/100): Market 1D (${smc.dailyContext}) / 4H (${smc.bias4H}) uptrend me hai — ${cand.locationValid ? 'Demand zone touch ho chuka hai, bullish confirmation candle close ka wait hai.' : `Healthy pullback ka wait karein Demand zone [${cand.entryZoneLow ?? '—'} – ${cand.entryZoneHigh ?? '—'}] par aane par LONG milega.`} ${intermarket.hinglishSummary}`
+          : `WAIT (No High-Probability Setup, Score ${sq}/100): Market ${regime.label} me hai (Range Position ${pdPct}). Mid-range chop me bina valid zone + candle close trigger ke entry nahi leni hai. Missing: ${allMissing.slice(0, 2).join(' | ') || 'Confirming closed-candle trigger'}.`;
+
+  const logicBreakdown = {
+    headline:
+      finalVerdict !== 'WAIT'
+        ? `${finalVerdict} SIGNAL ACTIVE — Grade ${setupGrade} (${sq}/100)`
+        : `WAIT — ${primarySide} Setup Standby (${sq}/100)`,
+    directionLogicHinglish:
+      finalVerdict === 'LONG'
+        ? `LONG KYUN DIYA GAYA HAI: 1D (${smc.dailyContext}), 4H (${smc.bias4H}), aur ${bundle.activeTimeframe} structure bullish alignment me hain. Price apne Smart Money Demand Zone par aa kar closed confirmation candle bana chuka hai.`
+        : finalVerdict === 'SHORT'
+          ? `SHORT KYUN DIYA GAYA HAI: Higher timeframes (1D: ${smc.dailyContext}, 4H: ${smc.bias4H}, 1H: ${smc.setup1H}) bearish/distribution me hain. Sellers ne Supply Order Block se rejection de kar closed bearish candle confirm ki hai.`
+          : primarySide === 'SHORT'
+            ? `ABHI WAIT KYUN HAI (Short Bias Standby): Market downtrend/bearish structure me hai, isliye LONG bilkul nahi lena hai. Lekin abhi price sahi Supply Zone [${cand.entryZoneLow ?? '—'} – ${cand.entryZoneHigh ?? '—'}] par nahi pahuncha ya confirmation candle close nahi hui.`
+            : `ABHI WAIT KYUN HAI (Long Bias Standby): Higher-timeframe lean bullish/range edge par hai, lekin price abhi Discount Demand Zone [${cand.entryZoneLow ?? '—'} – ${cand.entryZoneHigh ?? '—'}] + closed bullish candle confirmation ka intezaar kar raha hai.`,
+    locationReason: targetZoneObj
+      ? `${targetZoneObj.label} [${cand.entryZoneLow} – ${cand.entryZoneHigh}] | Strength: ${targetZoneObj.strength}/100 | Distance: ${cand.distanceFromZoneAtr ?? 0} ATR | Range Position: ${pdPct} (${execSmc?.premiumDiscount?.zoneLabel ?? 'N/A'})`
+      : `Koi strong intact OB/Demand/Supply zone abhi current price ke paas nahi hai (Range Position: ${pdPct}).`,
+    triggerProof:
+      cand.triggerConfirmed
+        ? `Closed ${bundle.activeTimeframe} confirmation candle / BOS / Order Flow absorption confirmed.`
+        : `Pending: ${bundle.activeTimeframe} par zone touch + closed confirmation candle (wick signal valid nahi maana jata).`,
+    slTargetReason: `Structural SL: ${cand.stopLoss} (${stopDistPts !== null && atr14 > 0 ? (stopDistPts / atr14).toFixed(2) : '—'} ATR zone ke bahar taaki stop-hunt me hit na ho). Targets liquidity pools par set hain: TP1 ${cand.tp1} (${cand.rrTp1}R), TP2 ${cand.tp2} (${cand.rrTp2}R), TP3 ${cand.tp3} (${cand.rrTp3}R).`,
+    intermarketReason: `${intermarket.referenceIndexName}: ${intermarket.hinglishSummary}`,
+    orderFlowReason: `L2 Book & Flow: ${orderFlow.overallBias} (Score ${orderFlow.flowScore}/100) • OI Regime: ${orderFlow.derivatives.oiPriceRegime} • Absorption: ${orderFlow.cvd.absorption}`,
+    whyOtherSideRejected: `${primarySide === 'LONG' ? 'SHORT' : 'LONG'} kyun reject hua (Score ${oppCand.qualityScore}/100): ${oppCand.missingConditions[0] || `Lower quality score (${oppCand.qualityScore}) vs ${primarySide} (${cand.qualityScore})`}`,
+    antiFlipLockStatus:
+      finalVerdict !== 'WAIT'
+        ? `LOCKED ${finalVerdict}: Jab tak SL (${cand.stopLoss}), TP3 (${cand.tp3}), ya closed candle invalidation na ho, trade opposite direction me flip nahi hogi.`
+        : `ANTI-FLIP WAIT MODE: Jab tak poora 4-Lane setup (HTF + Location + Closed Candle + Min ${regime.minRRRequired}R) pass nahi hota, signal WAIT par stable rahega.`,
+  };
 
   return {
     id: `${bundle.symbol}-${bundle.activeTimeframe}-${lastBarTime ?? bundle.fetchedAtMs}`,
@@ -1318,7 +1420,7 @@ export function evaluateFourLaneDecision(
     plan: {
       direction: finalVerdict,
       setupGrade,
-      entryMethod: finalVerdict === 'WAIT' && cand.locationValid ? cand.entryMethod : cand.entryMethod,
+      entryMethod: cand.entryMethod,
       entryZone: {
         low: cand.entryZoneLow,
         high: cand.entryZoneHigh,
@@ -1348,6 +1450,9 @@ export function evaluateFourLaneDecision(
       keyDrivers: cand.keyDrivers,
       missingConditions: finalVerdict === 'WAIT' ? allMissing : [],
       detailedReasoning: reasoningText,
+      cooldownActive: false,
+      cooldownMessage: null,
+      logicBreakdown,
     },
     warnings,
     missingData,

@@ -166,10 +166,13 @@ export const Deeepr2ChartWorkspace: React.FC<Props> = ({
       }
     }
 
-    // 3. Shaded Active / Planned Trade Risk-Reward Box (Red SL Zone + Green TP Zone)
+    // 3. Shaded Trade Risk-Reward Box ONLY for CONFIRMED LONG / SHORT trades!
+    // When verdict is WAIT, show subtle Armed Standby Watch box (dashed amber/sky) — NEVER fake active SL/TP boxes!
     const slPrice = decision?.plan.stopLoss ?? null;
     const tp2Price = decision?.plan.tp2 ?? null;
-    if (showTradeZoneBox && decision && slPrice !== null && tp2Price !== null) {
+    const isTradeActive = decision?.verdict === 'LONG' || decision?.verdict === 'SHORT';
+
+    if (showTradeZoneBox && decision && isTradeActive && slPrice !== null && tp2Price !== null) {
       const p = decision.plan;
       const entryRef =
         p.entryZone.optimal ?? p.entryZone.worstEdge ?? decision.assetPrice;
@@ -194,7 +197,7 @@ export const Deeepr2ChartWorkspace: React.FC<Props> = ({
             y2: Math.max(yEntry, ySl),
             fill: 'rgba(239, 68, 68, 0.16)',
             stroke: 'rgba(239, 68, 68, 0.65)',
-            label: `SL ZONE • ${formatAssetPrice(slPrice, symbol)}`,
+            label: `ACTIVE SL • ${formatAssetPrice(slPrice, symbol)}`,
             labelColor: '#f87171',
           });
         }
@@ -207,10 +210,38 @@ export const Deeepr2ChartWorkspace: React.FC<Props> = ({
             y2: Math.max(yEntry, yTp),
             fill: 'rgba(16, 185, 129, 0.14)',
             stroke: 'rgba(16, 185, 129, 0.65)',
-            label: `TP ZONE (${p.rrTp2 ?? '—'}R TP2 / ${p.rrTp3 ?? '—'}R TP3)`,
+            label: `ACTIVE TP (${p.rrTp2 ?? '—'}R TP2 / ${p.rrTp3 ?? '—'}R TP3)`,
             labelColor: '#34d399',
           });
         }
+      }
+    } else if (
+      showTradeZoneBox &&
+      decision &&
+      decision.verdict === 'WAIT' &&
+      decision.plan.entryZone.low !== null &&
+      decision.plan.entryZone.high !== null
+    ) {
+      // Draw subtle standby entry watch band while waiting for location + trigger
+      const yLow = series.priceToCoordinate(decision.plan.entryZone.low);
+      const yHigh = series.priceToCoordinate(decision.plan.entryZone.high);
+      if (yLow !== null && yHigh !== null) {
+        const startIdx = Math.max(0, candles.length - 12);
+        const boxStartX =
+          timeScale.timeToCoordinate(candles[startIdx].time as Time) ??
+          Math.max(60, lastBarX - 100);
+        const boxEndX = Math.max(boxStartX + 90, Math.min(rightEdgeX, lastBarX + 80));
+        boxes.push({
+          id: 'standby-watch-zone',
+          x1: boxStartX,
+          x2: boxEndX,
+          y1: Math.min(yLow, yHigh),
+          y2: Math.max(yLow, yHigh),
+          fill: 'rgba(250, 204, 21, 0.08)',
+          stroke: 'rgba(250, 204, 21, 0.45)',
+          label: `STANDBY WATCH ZONE (${decision.plan.entryZone.zoneLabel})`,
+          labelColor: '#facc15',
+        });
       }
     }
 
@@ -401,19 +432,29 @@ export const Deeepr2ChartWorkspace: React.FC<Props> = ({
       priceLinesRef.current.push(l);
     };
 
-    if (p.entryZone.optimal !== null) {
+    if (decision.verdict === 'LONG' || decision.verdict === 'SHORT') {
+      if (p.entryZone.optimal !== null) {
+        addLine(
+          p.entryZone.optimal,
+          '#facc15',
+          `${decision.verdict} ENTRY`,
+          LineStyle.Solid,
+          2
+        );
+      }
+      addLine(p.stopLoss, '#ef4444', 'STOP LOSS', LineStyle.Solid, 2);
+      addLine(p.tp1, '#34d399', `TP1 (${p.rrTp1 ?? '—'}R)`, LineStyle.Dashed, 1);
+      addLine(p.tp2, '#10b981', `TP2 (${p.rrTp2 ?? '—'}R)`, LineStyle.Dashed, 1);
+      addLine(p.tp3, '#059669', `TP3 (${p.rrTp3 ?? '—'}R)`, LineStyle.Dotted, 2);
+    } else if (p.entryZone.optimal !== null) {
       addLine(
         p.entryZone.optimal,
-        decision.verdict === 'WAIT' ? '#38bdf8' : '#facc15',
-        decision.verdict === 'WAIT' ? 'ARMED ENTRY' : `${decision.verdict} ENTRY`,
-        LineStyle.Solid,
-        2
+        '#f59e0b',
+        'WATCH ZONE (WAIT CONFIRM)',
+        LineStyle.Dashed,
+        1
       );
     }
-    addLine(p.stopLoss, '#ef4444', 'STOP LOSS', LineStyle.Solid, 2);
-    addLine(p.tp1, '#34d399', `TP1 (${p.rrTp1 ?? '—'}R)`, LineStyle.Dashed, 1);
-    addLine(p.tp2, '#10b981', `TP2 (${p.rrTp2 ?? '—'}R)`, LineStyle.Dashed, 1);
-    addLine(p.tp3, '#059669', `TP3 (${p.rrTp3 ?? '—'}R)`, LineStyle.Dotted, 2);
 
     // Key 1D / POC level
     const pdh = decision.smcReport.keySrLevels.find((s) => s.kind === 'PDH');

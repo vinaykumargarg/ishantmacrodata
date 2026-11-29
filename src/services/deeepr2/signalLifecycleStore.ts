@@ -13,6 +13,49 @@ const SIGNALS_STORAGE_KEY = 'DEEEPR2_ACTIVE_SIGNALS_V1';
 const LEDGER_STORAGE_KEY = 'DEEEPR2_IMMUTABLE_LEDGER_V1';
 const ALERTS_STORAGE_KEY = 'DEEEPR2_ALERTS_V1';
 const PAPER_STORAGE_KEY = 'DEEEPR2_PAPER_ORDERS_V1';
+const COOLDOWN_STORAGE_KEY = 'DEEEPR2_COOLDOWN_V1';
+
+interface PostExitCooldown {
+  symbol: DeeeprAssetSymbol;
+  tf: DeeeprTimeframe;
+  lastDirection: 'LONG' | 'SHORT';
+  closedAtMs: number;
+  closedAtBarTime: number | null;
+  cooldownMs: number;
+  reason: string;
+}
+
+function getCooldownMap(): Record<string, PostExitCooldown> {
+  return readStorage<Record<string, PostExitCooldown>>(COOLDOWN_STORAGE_KEY, {});
+}
+
+function recordPostExitCooldown(
+  symbol: DeeeprAssetSymbol,
+  tf: DeeeprTimeframe,
+  lastDirection: 'LONG' | 'SHORT',
+  closedAtBarTime: number | null,
+  reason: string
+): void {
+  const map = getCooldownMap();
+  const cooldownMs =
+    tf === '5M'
+      ? 10 * 60 * 1000
+      : tf === '15M'
+        ? 25 * 60 * 1000
+        : tf === '30M'
+          ? 40 * 60 * 1000
+          : 60 * 60 * 1000;
+  map[slotKey(symbol, tf)] = {
+    symbol,
+    tf,
+    lastDirection,
+    closedAtMs: Date.now(),
+    closedAtBarTime,
+    cooldownMs,
+    reason,
+  };
+  writeStorage(COOLDOWN_STORAGE_KEY, map);
+}
 
 const memStore = new Map<string, string>();
 
@@ -390,6 +433,13 @@ export function reconcileDecisionWithLifecycle(
   if (current && latestClosedCandle) {
     current = advanceLifecycleOnClosedCandle(current, latestClosedCandle);
     if (isTerminalState(current.state)) {
+      recordPostExitCooldown(
+        decision.symbol,
+        decision.timeframe,
+        current.direction,
+        latestClosedCandle.time,
+        `Previous ${current.direction} trade closed (${current.state}) — waiting market cooldown before opposite or re-entry.`
+      );
       delete map[key];
       writeStorage(SIGNALS_STORAGE_KEY, map);
       current = null;
@@ -399,43 +449,112 @@ export function reconcileDecisionWithLifecycle(
     }
   }
 
+  // Enforce Post-Exit / Invalidation Anti-Flip Cooldown
+  const cooldownMap = getCooldownMap();
+  const cd = cooldownMap[key];
+  let cooldownActive = false;
+  let cooldownMsg: string | null = null;
+  if (cd) {
+    const elapsedMs = Date.now() - cd.closedAtMs;
+    if (elapsedMs < cd.cooldownMs) {
+      cooldownActive = true;
+      const minsLeft = Math.max(1, Math.ceil((cd.cooldownMs - elapsedMs) / 60000));
+      cooldownMsg = `ANTI-FLIP COOLDOWN ACTIVE (${minsLeft}m remaining): Previous ${cd.lastDirection} setup terminated. Waiting fresh closed-candle structure before next entry.`;
+    } else {
+      delete cooldownMap[key];
+      writeStorage(COOLDOWN_STORAGE_KEY, cooldownMap);
+    }
+  }
+
+  // Cross-Timeframe Consistency Guard: don't open 15M/1H opposite to active locked HTF trade on same symbol
+  const htfConflictsLocked = Object.values(map).find(
+    (rec) =>
+      rec.symbol === decision.symbol &&
+      !isTerminalState(rec.state) &&
+      rec.timeframe !== decision.timeframe &&
+      (rec.timeframe === '1D' || rec.timeframe === '4H' || (rec.timeframe === '1H' && decision.timeframe === '15M')) &&
+      decision.verdict !== 'WAIT' &&
+      rec.direction !== decision.verdict
+  );
+
+  let effectiveDecision = decision;
+
   if (!current && decision.verdict !== 'WAIT') {
-    const created = createSignalFromDecision(decision);
-    if (created) {
-      map[key] = created;
-      writeStorage(SIGNALS_STORAGE_KEY, map);
-      current = created;
+    if (cooldownActive) {
+      effectiveDecision = {
+        ...decision,
+        verdict: 'WAIT',
+        plan: {
+          ...decision.plan,
+          direction: 'WAIT',
+          setupGrade: 'WAIT',
+          cooldownActive: true,
+          cooldownMessage: cooldownMsg,
+          missingConditions: [cooldownMsg ?? 'Cooldown active', ...decision.plan.missingConditions],
+          detailedReasoning: `${cooldownMsg} ${decision.plan.detailedReasoning}`,
+        },
+      };
+    } else if (htfConflictsLocked) {
+      const lockMsg = `HTF LOCK CONFLICT: ${decision.symbol} ${htfConflictsLocked.timeframe} is actively LOCKED ${htfConflictsLocked.direction}. Lower TF opposite ${decision.verdict} blocked to prevent flip-flop.`;
+      effectiveDecision = {
+        ...decision,
+        verdict: 'WAIT',
+        plan: {
+          ...decision.plan,
+          direction: 'WAIT',
+          setupGrade: 'WAIT',
+          missingConditions: [lockMsg, ...decision.plan.missingConditions],
+          detailedReasoning: lockMsg,
+        },
+      };
+    } else {
+      const created = createSignalFromDecision(decision);
+      if (created) {
+        map[key] = created;
+        writeStorage(SIGNALS_STORAGE_KEY, map);
+        current = created;
+      }
     }
   }
 
   // If an active non-terminal thesis exists, prevent accidental flip to opposite direction
-  let effectiveDecision = decision;
   if (current && !isTerminalState(current.state)) {
     const lockedDir = current.direction;
-    if (decision.verdict !== lockedDir) {
-      effectiveDecision = {
-        ...decision,
-        verdict: lockedDir,
-        plan: {
-          ...decision.plan,
-          direction: lockedDir,
-          entryZone: {
-            low: current.entryZoneLow,
-            high: current.entryZoneHigh,
-            optimal: current.plannedEntry,
-            worstEdge: current.plannedEntry,
-            zoneLabel: decision.plan.entryZone.zoneLabel,
-          },
-          stopLoss: current.stopLoss,
-          tp1: current.tp1,
-          tp2: current.tp2,
-          tp3: current.tp3,
-          invalidationLevel: current.invalidationLevel,
-          invalidationCondition: current.invalidationCondition,
-          detailedReasoning: `ACTIVE THESIS LOCKED (${current.state}): Holding ${lockedDir} from ${current.plannedEntry}. Opposite signals ignored until SL (${current.stopLoss}), TP3 (${current.tp3}), or closed-candle invalidation (${current.invalidationLevel}).`,
+    const lockedSq = current.setupQualityScore;
+    const lockedGrade = lockedSq >= 82 ? 'A+' : lockedSq >= 72 ? 'A' : 'B';
+    effectiveDecision = {
+      ...decision,
+      verdict: lockedDir,
+      setupQualityScore: lockedSq,
+      plan: {
+        ...decision.plan,
+        direction: lockedDir,
+        setupGrade: lockedGrade,
+        entryZone: {
+          low: current.entryZoneLow,
+          high: current.entryZoneHigh,
+          optimal: current.plannedEntry,
+          worstEdge: current.plannedEntry,
+          zoneLabel: decision.plan.entryZone.zoneLabel,
         },
-      };
-    }
+        stopLoss: current.stopLoss,
+        tp1: current.tp1,
+        tp2: current.tp2,
+        tp3: current.tp3,
+        invalidationLevel: current.invalidationLevel,
+        invalidationCondition: current.invalidationCondition,
+        keyDrivers: current.keyDrivers.length > 0 ? current.keyDrivers : decision.plan.keyDrivers,
+        missingConditions: [],
+        detailedReasoning: `ACTIVE THESIS LOCKED (${current.state}): Holding ${lockedDir} from ${current.plannedEntry}. ${current.tp1Hit ? 'TP1 hit (SL moved to Breakeven). ' : ''}Opposite signals strictly blocked until SL (${current.stopLoss}), TP3 (${current.tp3}), or closed-candle invalidation (${current.invalidationLevel}).`,
+        logicBreakdown: decision.plan.logicBreakdown
+          ? {
+              ...decision.plan.logicBreakdown,
+              headline: `LOCKED ${lockedDir} — ${current.state} (${lockedSq}/100)`,
+              antiFlipLockStatus: `LOCKED ${lockedDir} [${current.state}]: Opposite direction blocked until SL (${current.stopLoss}), TP3 (${current.tp3}), or closed candle close beyond ${current.invalidationLevel}.`,
+            }
+          : decision.plan.logicBreakdown,
+      },
+    };
   }
 
   return {
@@ -486,6 +605,13 @@ export function manuallyCloseActiveSignal(
   };
 
   appendToImmutableLedger(closed);
+  recordPostExitCooldown(
+    symbol,
+    tf,
+    current.direction,
+    current.lastClosedCandleTime,
+    `Manually closed ${current.direction} thesis — brief cooldown active to avoid immediate re-entry.`
+  );
   delete map[key];
   writeStorage(SIGNALS_STORAGE_KEY, map);
   return getImmutableLedger();

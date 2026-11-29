@@ -1375,29 +1375,6 @@ export function analyzeMultiTimeframeSmc(
         ? 'BEARISH'
         : 'NONE';
 
-  // HTF Allowed Direction Rule (R22)
-  let htfAllowedDirection: SmcMultiTimeframeReport['htfAllowedDirection'] = 'NONE';
-  if (
-    (dailyContext === 'STRONG_BULLISH' || dailyContext === 'BULLISH') &&
-    bias4H === 'BULLISH'
-  ) {
-    htfAllowedDirection = 'LONG';
-  } else if (
-    (dailyContext === 'STRONG_BEARISH' || dailyContext === 'BEARISH') &&
-    bias4H === 'BEARISH'
-  ) {
-    htfAllowedDirection = 'SHORT';
-  } else if (dailyContext === 'NEUTRAL' && bias4H === 'BULLISH') {
-    htfAllowedDirection = 'LONG';
-  } else if (dailyContext === 'NEUTRAL' && bias4H === 'BEARISH') {
-    htfAllowedDirection = 'SHORT';
-  } else if (bias4H === 'NEUTRAL') {
-    htfAllowedDirection = 'BOTH_EDGES_ONLY';
-  } else {
-    // 1D and 4H directly oppose -> allow edge-only mean reversion or wait
-    htfAllowedDirection = 'BOTH_EDGES_ONLY';
-  }
-
   // Structure weights (R23): 1D=35, 4H=30, 1H=20, 15M=15
   let bullWeight = 0;
   let bearWeight = 0;
@@ -1431,45 +1408,72 @@ export function analyzeMultiTimeframeSmc(
 
   const alignmentScore = Math.round(Math.max(bullWeight, bearWeight));
 
-  // Aggregate valid demand/supply across execution TF, 1H, 4H, 1D relative to current price
+  // HTF Allowed Direction Rule (R22) — Prevent falling/trending markets from flip-flopping on BOTH_EDGES_ONLY
+  let htfAllowedDirection: SmcMultiTimeframeReport['htfAllowedDirection'] = 'NONE';
+  if (
+    (dailyContext === 'STRONG_BULLISH' || dailyContext === 'BULLISH') &&
+    (bias4H === 'BULLISH' || setup1H === 'BULLISH')
+  ) {
+    htfAllowedDirection = 'LONG';
+  } else if (
+    (dailyContext === 'STRONG_BEARISH' || dailyContext === 'BEARISH') &&
+    (bias4H === 'BEARISH' || setup1H === 'BEARISH')
+  ) {
+    htfAllowedDirection = 'SHORT';
+  } else if (bullWeight >= 58 && bearWeight <= 42) {
+    htfAllowedDirection = 'LONG';
+  } else if (bearWeight >= 58 && bullWeight <= 42) {
+    htfAllowedDirection = 'SHORT';
+  } else if (dailyContext === 'NEUTRAL' && bias4H === 'BULLISH') {
+    htfAllowedDirection = 'LONG';
+  } else if (dailyContext === 'NEUTRAL' && bias4H === 'BEARISH') {
+    htfAllowedDirection = 'SHORT';
+  } else {
+    htfAllowedDirection = 'BOTH_EDGES_ONLY';
+  }
+
+  // Aggregate valid demand/supply scoped sensibly to execution timeframe (+ 1 higher TF preferred)
+  // so 9+ ATR macro zones do not blow up intraday SL geometry
   const refPrice = bundle.quote.price ?? aExec?.lastClosedPrice ?? 0;
   const refAtr = aExec?.atr14 ?? (refPrice > 0 ? refPrice * 0.005 : 1);
-  const pooledZones: InstitutionalZone[] = [
+  const preferredTfs: DeeeprTimeframe[] =
+    executionTf === '5M' || executionTf === '15M' || executionTf === '30M'
+      ? [executionTf, '1H']
+      : executionTf === '1H'
+        ? ['1H', '4H']
+        : ['4H', '1D'];
+
+  const scopedZones: InstitutionalZone[] = [
     ...(byTimeframe[executionTf]?.zones ?? []),
     ...(byTimeframe['1H']?.zones ?? []),
     ...(byTimeframe['4H']?.zones ?? []),
     ...(byTimeframe['1D']?.zones ?? []),
-  ];
+  ].filter((z, idx, arr) => arr.findIndex((o) => o.id === z.id) === idx);
+
+  const pickBestZones = (bias: 'BULLISH' | 'BEARISH'): InstitutionalZone[] => {
+    const candidates = scopedZones.filter(
+      (z) =>
+        z.bias === bias &&
+        z.status !== 'INVALIDATED' &&
+        !z.contested &&
+        (bias === 'BULLISH' ? z.upper <= refPrice + 0.65 * refAtr : z.lower >= refPrice - 0.65 * refAtr)
+    );
+    const localSized = candidates.filter(
+      (z) => preferredTfs.includes(z.tf) && (z.upper - z.lower) <= 2.4 * refAtr
+    );
+    const pool = localSized.length > 0 ? localSized : candidates;
+    return pool.sort((a, b) => {
+      const distA = bias === 'BULLISH' ? Math.max(0, refPrice - a.upper) : Math.max(0, a.lower - refPrice);
+      const distB = bias === 'BULLISH' ? Math.max(0, refPrice - b.upper) : Math.max(0, b.lower - refPrice);
+      return distA - distB || b.strength - a.strength;
+    });
+  };
 
   // Nearest valid demand strictly AT or BELOW price
-  const validDemands = pooledZones
-    .filter(
-      (z) =>
-        z.bias === 'BULLISH' &&
-        z.status !== 'INVALIDATED' &&
-        !z.contested &&
-        z.upper <= refPrice + 0.65 * refAtr
-    )
-    .sort((a, b) => {
-      const distA = Math.abs(refPrice - a.upper);
-      const distB = Math.abs(refPrice - b.upper);
-      return distA - distB || b.strength - a.strength;
-    });
+  const validDemands = pickBestZones('BULLISH');
 
   // Nearest valid supply strictly AT or ABOVE price
-  const validSupplies = pooledZones
-    .filter(
-      (z) =>
-        z.bias === 'BEARISH' &&
-        z.status !== 'INVALIDATED' &&
-        !z.contested &&
-        z.lower >= refPrice - 0.65 * refAtr
-    )
-    .sort((a, b) => {
-      const distA = Math.abs(a.lower - refPrice);
-      const distB = Math.abs(b.lower - refPrice);
-      return distA - distB || b.strength - a.strength;
-    });
+  const validSupplies = pickBestZones('BEARISH');
 
   const allSweeps = [
     ...(aExec?.liquidityPools ?? []),
@@ -1500,7 +1504,7 @@ export function analyzeMultiTimeframeSmc(
       level: validDemands[0].upper,
       kind: 'SUPPORT',
       tf: validDemands[0].tf,
-      touches: validDemands[0].touchCount,
+      touches: validDemands[0].testCount,
     });
   }
   if (validSupplies[0]) {
@@ -1508,7 +1512,7 @@ export function analyzeMultiTimeframeSmc(
       level: validSupplies[0].lower,
       kind: 'RESISTANCE',
       tf: validSupplies[0].tf,
-      touches: validSupplies[0].touchCount,
+      touches: validSupplies[0].testCount,
     });
   }
 

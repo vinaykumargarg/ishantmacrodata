@@ -196,7 +196,30 @@ export const Deeepr2RightPanel: React.FC<Props> = ({
             </span>
             <span className="font-mono">Conf: {decision.calibratedConfidence}%</span>
           </div>
+
+          {/* Side-by-Side Long vs Short Readiness Bar */}
+          <div className="mt-2 pt-2 border-t border-white/10 grid grid-cols-2 gap-2 text-[10px]">
+            <div className="bg-black/25 rounded px-2 py-1 flex items-center justify-between">
+              <span className="text-emerald-300 font-semibold">LONG Readiness</span>
+              <span className="font-mono font-bold text-white">{decision.longQualityScore}/100</span>
+            </div>
+            <div className="bg-black/25 rounded px-2 py-1 flex items-center justify-between">
+              <span className="text-rose-300 font-semibold">SHORT Readiness</span>
+              <span className="font-mono font-bold text-white">{decision.shortQualityScore}/100</span>
+            </div>
+          </div>
         </div>
+
+        {/* Anti-Flip Cooldown / Stability Alert */}
+        {plan.cooldownActive && plan.cooldownMessage && (
+          <div className="bg-amber-500/15 border border-amber-500/45 rounded-lg p-2.5 text-[11px] text-amber-200 flex items-start gap-2">
+            <Clock className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+            <div>
+              <div className="font-bold text-amber-300">ANTI-FLIP COOLDOWN LOCK</div>
+              <div className="mt-0.5 leading-snug">{plan.cooldownMessage}</div>
+            </div>
+          </div>
+        )}
 
         {/* Intermarket Dynamic Flow (USDT.D for Crypto / DXY for Gold) */}
         {decision.intermarket && (
@@ -237,10 +260,11 @@ export const Deeepr2RightPanel: React.FC<Props> = ({
         )}
 
         {/* Exact Trade Parameters (Entry, SL, TP1/2/3, R:R, Size) */}
-        <div className="bg-[#070a10] border border-[#1b2436] rounded-lg p-3 space-y-2">
+        <div className={`bg-[#070a10] border rounded-lg p-3 space-y-2 ${decision.verdict === 'WAIT' ? 'border-amber-500/25' : 'border-[#1b2436]'}`}>
           <div className="flex items-center justify-between text-[11px]">
             <span className="text-slate-400 font-medium flex items-center gap-1">
-              <Target className="w-3.5 h-3.5 text-sky-400" /> Entry Method
+              <Target className="w-3.5 h-3.5 text-sky-400" />
+              {decision.verdict === 'WAIT' ? 'Standby Watch Zone (Not Active)' : 'Active Entry Method'}
             </span>
             <span className="font-mono text-sky-300 font-semibold">
               {plan.entryMethod.replace(/_/g, ' ')}
@@ -250,7 +274,7 @@ export const Deeepr2RightPanel: React.FC<Props> = ({
           <div className="grid grid-cols-2 gap-2 text-[11px]">
             <div className="bg-[#0b0f17] rounded p-2 border border-[#1b2436]">
               <div className="text-[10px] text-slate-500">
-                {decision.verdict === 'WAIT' ? 'Armed Entry Zone' : 'Planned Entry Zone'}
+                {decision.verdict === 'WAIT' ? 'Standby Zone (Wait Retest)' : 'Active Entry Zone'}
               </div>
               <div className="font-mono font-semibold text-amber-300 mt-0.5">
                 {plan.entryZone.low !== null && plan.entryZone.high !== null
@@ -401,9 +425,15 @@ export const Deeepr2RightPanel: React.FC<Props> = ({
             <div className="text-[11px] text-slate-300 mt-0.5">{plan.invalidationCondition}</div>
           </div>
 
-          <div className="pt-2 border-t border-[#1b2436] space-y-1.5">
-            <div className="text-[10px] uppercase text-sky-400 font-semibold flex items-center gap-1">
-              <CheckCircle2 className="w-3.5 h-3.5 text-sky-400" /> Complete Institutional Trade Thesis & Reason
+          <div className="pt-2 border-t border-[#1b2436] space-y-2">
+            <div className="text-[10px] uppercase text-sky-400 font-bold flex items-center justify-between">
+              <span className="flex items-center gap-1">
+                <CheckCircle2 className="w-3.5 h-3.5 text-sky-400" />
+                Proper Trade Logic (Long / Short Kyun Diya?)
+              </span>
+              {plan.logicBreakdown && (
+                <span className="text-[9px] text-slate-400 font-mono">{plan.logicBreakdown.headline}</span>
+              )}
             </div>
             <div className="grid grid-cols-2 gap-1.5 text-[10px] font-mono">
               <div className="bg-[#0b0f17] border border-[#1b2436] rounded px-2 py-1">
@@ -421,15 +451,45 @@ export const Deeepr2RightPanel: React.FC<Props> = ({
                 <span className="text-slate-200 font-semibold">{decision.smcReport.bias4H}</span>
               </div>
               <div className="bg-[#0b0f17] border border-[#1b2436] rounded px-2 py-1">
-                <span className="text-slate-500">Trigger: </span>
+                <span className="text-slate-500">1H / Trigger: </span>
                 <span className={decision.verdict !== 'WAIT' ? 'text-emerald-300 font-semibold' : 'text-amber-300'}>
-                  {decision.verdict !== 'WAIT' ? 'CONFIRMED' : 'WAITING CANDLE'}
+                  {decision.smcReport.setup1H} • {decision.verdict !== 'WAIT' ? 'CONFIRMED' : 'WAITING'}
                 </span>
               </div>
             </div>
-            <p className="text-[11px] text-slate-300 leading-relaxed bg-[#0b0f17] border border-[#1b2436] rounded p-2.5">
-              {plan.detailedReasoning}
-            </p>
+
+            {plan.logicBreakdown ? (
+              <div className="space-y-1.5 text-[11px] leading-relaxed bg-[#0b0f17] border border-[#1b2436] rounded p-2.5 text-slate-300">
+                <div>
+                  <span className="font-bold text-sky-300">1. Direction Reason: </span>
+                  {plan.logicBreakdown.directionLogicHinglish}
+                </div>
+                <div>
+                  <span className="font-bold text-emerald-300">2. Entry Location & Zone: </span>
+                  {plan.logicBreakdown.locationReason}
+                </div>
+                <div>
+                  <span className="font-bold text-amber-300">3. Trigger Candle Proof: </span>
+                  {plan.logicBreakdown.triggerProof}
+                </div>
+                <div>
+                  <span className="font-bold text-cyan-300">4. SL & Targets Logic: </span>
+                  {plan.logicBreakdown.slTargetReason}
+                </div>
+                <div>
+                  <span className="font-bold text-purple-300">5. Opposite Side Rejected: </span>
+                  {plan.logicBreakdown.whyOtherSideRejected}
+                </div>
+                <div className="pt-1 border-t border-[#1b2436] text-[10px] text-slate-400">
+                  <span className="font-bold text-rose-300">Anti-Flip Lock: </span>
+                  {plan.logicBreakdown.antiFlipLockStatus}
+                </div>
+              </div>
+            ) : (
+              <p className="text-[11px] text-slate-300 leading-relaxed bg-[#0b0f17] border border-[#1b2436] rounded p-2.5">
+                {plan.detailedReasoning}
+              </p>
+            )}
           </div>
         </div>
       </div>

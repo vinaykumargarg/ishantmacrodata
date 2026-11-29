@@ -724,6 +724,18 @@ export type EntryMethodType =
 
 export type VerdictDirection = 'LONG' | 'SHORT' | 'WAIT';
 
+export interface TradeLogicBreakdown {
+  headline: string;
+  directionLogicHinglish: string;
+  locationReason: string;
+  triggerProof: string;
+  slTargetReason: string;
+  intermarketReason: string;
+  orderFlowReason: string;
+  whyOtherSideRejected: string;
+  antiFlipLockStatus: string;
+}
+
 export interface TradePlan {
   direction: VerdictDirection;
   setupGrade: 'A+' | 'A' | 'B' | 'WAIT';
@@ -756,6 +768,9 @@ export interface TradePlan {
   keyDrivers: string[];
   missingConditions: string[];
   detailedReasoning: string;
+  cooldownActive?: boolean;
+  cooldownMessage?: string | null;
+  logicBreakdown?: TradeLogicBreakdown;
 }
 
 export interface MasterDecisionPacket {

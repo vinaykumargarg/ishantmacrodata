@@ -218,30 +218,31 @@ export const DeeeprAiChartView: React.FC = () => {
         setQuote((prev) =>
           prev
             ? {
-                ...prev,
-                price: upd.price ?? prev.price,
-                bid: upd.bid ?? prev.bid,
-                ask: upd.ask ?? prev.ask,
-                change24hPct: upd.change24hPct ?? prev.change24hPct,
-                high24h: upd.high24h ?? prev.high24h,
-                low24h: upd.low24h ?? prev.low24h,
-                volume24hUsd: upd.volume24hUsd ?? prev.volume24hUsd,
-                meta: {
-                  ...prev.meta,
-                  status: upd.connected ? 'LIVE' : prev.meta.status,
-                  lastUpdatedMs: Date.now(),
-                },
-              }
+              ...prev,
+              price: upd.price ?? prev.price,
+              bid: upd.bid ?? prev.bid,
+              ask: upd.ask ?? prev.ask,
+              change24hPct: upd.change24hPct ?? prev.change24hPct,
+              high24h: upd.high24h ?? prev.high24h,
+              low24h: upd.low24h ?? prev.low24h,
+              volume24hUsd: upd.volume24hUsd ?? prev.volume24hUsd,
+              meta: {
+                ...prev.meta,
+                status: upd.connected ? 'LIVE' : prev.meta.status,
+                lastUpdatedMs: Date.now(),
+              },
+            }
             : prev
         );
       }
 
       if (upd.candleTick) {
         const tick = upd.candleTick;
+        const tickBarTime = Math.floor(tick.time / tfSec) * tfSec;
         setCandles((prev) => {
           if (prev.length === 0) return prev;
           const last = prev[prev.length - 1];
-          if (last.time === tick.time) {
+          if (last.time === tickBarTime) {
             const updated: OhlcCandle = {
               ...last,
               high: Math.max(last.high, tick.price),
@@ -251,10 +252,10 @@ export const DeeeprAiChartView: React.FC = () => {
             };
             return [...prev.slice(0, -1), updated];
           }
-          if (tick.time > last.time) {
+          if (tickBarTime > last.time) {
             const closedPrev: OhlcCandle = { ...last, closed: true };
             const nextBar: OhlcCandle = {
-              time: Math.floor(tick.time / tfSec) * tfSec,
+              time: tickBarTime,
               open: tick.price,
               high: tick.price,
               low: tick.price,
@@ -299,9 +300,13 @@ export const DeeeprAiChartView: React.FC = () => {
   const sizing = useMemo(() => {
     if (!decision || decision.plan.stopLoss === null) return null;
     const entryRef =
-      decision.assetPrice ??
-      decision.plan.entryZone.worstEdge ??
-      decision.plan.entryZone.optimal;
+      decision.verdict === 'WAIT'
+        ? decision.plan.entryZone.optimal ??
+          decision.plan.entryZone.worstEdge ??
+          decision.assetPrice
+        : decision.plan.entryZone.worstEdge ??
+          decision.assetPrice ??
+          decision.plan.entryZone.optimal;
     if (entryRef === null) return null;
     return calculatePositionSizing(
       {
@@ -463,11 +468,10 @@ export const DeeeprAiChartView: React.FC = () => {
                 key={sym}
                 type="button"
                 onClick={() => selectAsset(sym)}
-                className={`px-2.5 py-1.5 rounded text-xs font-semibold transition border ${
-                  isSel
+                className={`px-2.5 py-1.5 rounded text-xs font-semibold transition border ${isSel
                     ? 'bg-sky-600 text-white border-sky-400 shadow-sm'
                     : 'bg-[#070a10] text-slate-300 border-[#1b2436] hover:border-slate-500'
-                }`}
+                  }`}
               >
                 {s.shortLabel}
               </button>
@@ -482,11 +486,10 @@ export const DeeeprAiChartView: React.FC = () => {
                 key={tf}
                 type="button"
                 onClick={() => setTimeframe(tf)}
-                className={`px-2 py-1 rounded text-[11px] font-mono font-semibold transition ${
-                  timeframe === tf
+                className={`px-2 py-1 rounded text-[11px] font-mono font-semibold transition ${timeframe === tf
                     ? 'bg-sky-500/25 text-sky-300'
                     : 'text-slate-400 hover:text-slate-200'
-                }`}
+                  }`}
               >
                 {tf}
               </button>
@@ -630,3 +633,4 @@ export const DeeeprAiChartView: React.FC = () => {
 };
 
 export default DeeeprAiChartView;
+
