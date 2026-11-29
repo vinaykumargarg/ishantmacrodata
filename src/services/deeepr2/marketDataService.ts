@@ -17,6 +17,8 @@ import {
 
 export function getTimeframeSeconds(tf: DeeeprTimeframe): number {
   switch (tf) {
+    case '5M':
+      return 5 * 60;
     case '15M':
       return 15 * 60;
     case '30M':
@@ -367,6 +369,8 @@ function resampleCandles(
 
 function mapBinanceInterval(tf: DeeeprTimeframe): string {
   switch (tf) {
+    case '5M':
+      return '5m';
     case '15M':
       return '15m';
     case '30M':
@@ -384,6 +388,8 @@ function mapBinanceInterval(tf: DeeeprTimeframe): string {
 
 function mapOkxBar(tf: DeeeprTimeframe): string {
   switch (tf) {
+    case '5M':
+      return '5m';
     case '15M':
       return '15m';
     case '30M':
@@ -401,6 +407,8 @@ function mapOkxBar(tf: DeeeprTimeframe): string {
 
 function mapKrakenInterval(tf: DeeeprTimeframe): number {
   switch (tf) {
+    case '5M':
+      return 5;
     case '15M':
       return 15;
     case '30M':
@@ -503,7 +511,8 @@ async function fetchCoinbaseKlines(
   let needsResample30M = false;
   let needsResample1W = false;
 
-  if (tf === '15M') gran = 900;
+  if (tf === '5M') gran = 300;
+  else if (tf === '15M') gran = 900;
   else if (tf === '30M') {
     gran = 900;
     needsResample30M = true;
@@ -613,7 +622,8 @@ async function fetchBybitKlines(
   limit: number = 200
 ): Promise<{ candles: OhlcCandle[]; meta: DataFeedMeta } | null> {
   let interval = '60';
-  if (tf === '15M') interval = '15';
+  if (tf === '5M') interval = '5';
+  else if (tf === '15M') interval = '15';
   else if (tf === '30M') interval = '30';
   else if (tf === '1H') interval = '60';
   else if (tf === '4H') interval = '240';
@@ -669,7 +679,10 @@ async function fetchYahooKlines(
   let yRange = '1mo';
   let resample4H = false;
 
-  if (tf === '15M') {
+  if (tf === '5M') {
+    yInterval = '5m';
+    yRange = '5d';
+  } else if (tf === '15M') {
     yInterval = '15m';
     yRange = '10d';
   } else if (tf === '30M') {

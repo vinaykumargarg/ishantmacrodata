@@ -315,6 +315,8 @@ function getTfOriginWeight(tf: DeeeprTimeframe): number {
       return 8;
     case '15M':
       return 5;
+    case '5M':
+      return 4;
   }
 }
 

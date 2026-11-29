@@ -38,7 +38,8 @@ const DEFAULT_BASE_PRICES: Record<string, { price: number; bid: number; ask: num
   XAGUSD: { price: 47.80, bid: 47.75, ask: 47.85, source: 'Silver Spot Feed' },
   USDTD: { price: 5.42, bid: 5.41, ask: 5.43, source: 'TradingView CRYPTOCAP:USDT.D' },
   DXY: { price: 102.35, bid: 102.30, ask: 102.40, source: 'Intermarket FX Dollar Index' },
-  WTI: { price: 76.50, bid: 76.45, ask: 76.55, source: 'NYMEX WTI Crude' }
+  WTI: { price: 71.50, bid: 71.45, ask: 71.55, source: 'NYMEX WTI Crude' },
+  USOIL: { price: 71.50, bid: 71.45, ask: 71.55, source: 'NYMEX WTI Crude' }
 };
 
 export function normalizeSymbolKey(sym: string): string {
@@ -52,7 +53,7 @@ export function normalizeSymbolKey(sym: string): string {
   if (upper === 'SILVER' || upper === 'XAG' || upper === 'SLV' || upper === 'XAGUSD') return 'SLVUSDT';
   if (upper === 'USDT.D' || upper === 'USDTD') return 'USDTD';
   if (upper === 'DXY') return 'DXY';
-  if (upper === 'WTI' || upper === 'OIL') return 'WTI';
+  if (upper === 'USOIL' || upper === 'WTI' || upper === 'OIL') return 'WTI';
   return upper.endsWith('USDT') ? upper : `${upper}USDT`;
 }
 

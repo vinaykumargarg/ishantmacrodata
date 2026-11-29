@@ -778,3 +778,10 @@ function generateSyntheticCandles(currentPrice: number, count: number, tf: Timef
   }
   return candles;
 }
+
+// Re-export Trend 2.0 Engine types & services
+export * from './trend2/types';
+export * from './trend2/trendMathEngine';
+export * from './trend2/trendIntelligenceEngine';
+export * from './trend2/trendDataService';
+

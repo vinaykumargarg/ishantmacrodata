@@ -8,7 +8,7 @@ export type DeeeprAssetSymbol =
   | 'XAGUSD'
   | 'USOIL';
 
-export type DeeeprTimeframe = '15M' | '30M' | '1H' | '4H' | '1D' | '1W';
+export type DeeeprTimeframe = '5M' | '15M' | '30M' | '1H' | '4H' | '1D' | '1W';
 
 export type AssetCategory = 'CRYPTO' | 'METAL' | 'ENERGY';
 
