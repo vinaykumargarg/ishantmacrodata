@@ -530,6 +530,33 @@ export interface InstitutionalZone {
   label: string;
 }
 
+export interface SmcTrendline {
+  id: string;
+  kind: 'SUPPORT_ASCENDING' | 'RESISTANCE_DESCENDING';
+  tf: DeeeprTimeframe;
+  startTime: number;
+  startPrice: number;
+  endTime: number;
+  endPrice: number;
+  slope: number;
+  touches: number;
+  broken: boolean;
+  active: boolean;
+  label: string;
+}
+
+export interface IntermarketRelationshipAnalysis {
+  assetCategory: AssetCategory;
+  referenceIndexName: string; // 'USDT.D (Tether Dominance)' or 'DXY & Real Yields'
+  referencePrice: number | null;
+  referenceChange24hPct: number | null;
+  referenceTrend: 'RISING' | 'FALLING' | 'NEUTRAL';
+  correlationState: 'INVERSE_CONFIRMED' | 'DIVERGENT_CONFLICT' | 'NEUTRAL_NOISE';
+  macroPermission: 'PERMIT_LONG' | 'PERMIT_SHORT' | 'VETO_LONG' | 'VETO_SHORT' | 'NEUTRAL';
+  detailedExplanation: string;
+  hinglishSummary: string;
+}
+
 export interface VolumeProfileLevels {
   poc: number | null;
   vah: number | null;
@@ -556,6 +583,7 @@ export interface SmcTimeframeAnalysis {
   events: StructureEvent[];
   zones: InstitutionalZone[];
   liquidityPools: LiquidityPool[];
+  trendlines: SmcTrendline[];
   premiumDiscount: PremiumDiscountMap | null;
   volumeProfile: VolumeProfileLevels;
   displacementDetected: boolean;
@@ -577,6 +605,7 @@ export interface SmcMultiTimeframeReport {
   nearestValidDemand: InstitutionalZone | null;
   nearestValidSupply: InstitutionalZone | null;
   activeLiquiditySweep: LiquidityPool | null;
+  trendlines: SmcTrendline[];
   keySrLevels: Array<{
     level: number;
     kind: 'SUPPORT' | 'RESISTANCE' | 'PDH' | 'PDL' | 'PWH' | 'PWL' | 'POC';
@@ -738,6 +767,7 @@ export interface MasterDecisionPacket {
   change24hPct: number | null;
   rsi14: number | null;
   regime: MarketRegimeReport;
+  intermarket: IntermarketRelationshipAnalysis;
   smcReport: SmcMultiTimeframeReport;
   orderFlow: OrderFlowReport;
   lanes: EvidenceLaneReport[];

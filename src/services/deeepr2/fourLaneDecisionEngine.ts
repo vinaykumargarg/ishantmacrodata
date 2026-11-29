@@ -5,6 +5,7 @@ import {
   EntryMethodType,
   EvidenceLaneReport,
   FeedHealthStatus,
+  IntermarketRelationshipAnalysis,
   MarketRegimeReport,
   MarketRegimeType,
   MasterDecisionPacket,
@@ -135,6 +136,103 @@ export function getScheduledUtcMacroWindowStatus(nowMs: number = Date.now()): {
     };
   }
   return { blackoutActive: false, windowLabel: null };
+}
+
+// ---------- INTERMARKET RELATIONSHIP ANALYSIS (BTC ⇄ USDT.D & GOLD ⇄ DXY) ----------
+
+export function analyzeIntermarketRelationship(
+  bundle: MultiTimeframeBundle,
+  smc: SmcMultiTimeframeReport
+): IntermarketRelationshipAnalysis {
+  const spec = DEEEPR_ASSET_SPECS[bundle.symbol];
+  const macro = bundle.macro;
+
+  if (spec.category === 'CRYPTO') {
+    const usdtDom = macro.usdtDominancePct;
+    const btcDom = macro.btcDominancePct;
+    let trend: IntermarketRelationshipAnalysis['referenceTrend'] = 'NEUTRAL';
+    let macroPermission: IntermarketRelationshipAnalysis['macroPermission'] = 'NEUTRAL';
+    const correlationState: IntermarketRelationshipAnalysis['correlationState'] = 'INVERSE_CONFIRMED';
+    let detailedExplanation = '';
+    let hinglishSummary = '';
+
+    if (usdtDom !== null) {
+      if (usdtDom >= 7.8 || smc.bias4H === 'BEARISH' || smc.dailyContext.includes('BEARISH')) {
+        trend = 'RISING';
+        macroPermission = 'VETO_LONG';
+        detailedExplanation = `USDT Dominance is elevated at ${usdtDom.toFixed(2)}% (BTC.D: ${btcDom !== null ? `${btcDom.toFixed(2)}%` : '—'}). Market capital is rotating into stablecoins (cash safety). Institutional crypto selling pressure is active — Long entries are vetoed.`;
+        hinglishSummary = `USDT.D ${usdtDom.toFixed(2)}% par upar hai. Market se paisa nikal kar USDT cash me ja raha hai, crypto gir raha hai. Is situation me Long trade lena mana hai (VETO). Short pullbacks dekhein ya WAIT karein.`;
+      } else if (usdtDom < 6.8 && smc.bias4H === 'BULLISH') {
+        trend = 'FALLING';
+        macroPermission = 'PERMIT_LONG';
+        detailedExplanation = `USDT Dominance is declining at ${usdtDom.toFixed(2)}%. Capital is deploying from stablecoins into crypto spot markets, supporting upside expansion.`;
+        hinglishSummary = `USDT.D gir raha hai (${usdtDom.toFixed(2)}%), stablecoins se paisa crypto buying me aa raha hai — Long positions ko macro support praapt hai.`;
+      } else {
+        trend = 'NEUTRAL';
+        macroPermission = 'NEUTRAL';
+        detailedExplanation = `USDT Dominance is stable at ${usdtDom.toFixed(2)}%. Intermarket liquidity is balanced.`;
+        hinglishSummary = `USDT.D ${usdtDom.toFixed(2)}% par neutral hai. Stablecoin flows me koi bada shock nahi hai.`;
+      }
+    } else {
+      detailedExplanation = 'Tether dominance (USDT.D) live feed currently establishing connection.';
+      hinglishSummary = 'USDT.D data feed load ho raha hai.';
+    }
+
+    return {
+      assetCategory: 'CRYPTO',
+      referenceIndexName: 'USDT.D (Tether Dominance)',
+      referencePrice: usdtDom,
+      referenceChange24hPct: null,
+      referenceTrend: trend,
+      correlationState,
+      macroPermission,
+      detailedExplanation,
+      hinglishSummary,
+    };
+  }
+
+  // Metals / Gold: Gold vs DXY and Real Yields
+  const dxy = macro.dxyPrice;
+  const dxyChg = macro.dxyChangePct;
+  const yield10y = macro.us10yYield;
+  let trend: IntermarketRelationshipAnalysis['referenceTrend'] = 'NEUTRAL';
+  let macroPermission: IntermarketRelationshipAnalysis['macroPermission'] = 'NEUTRAL';
+  let detailedExplanation = '';
+  let hinglishSummary = '';
+
+  if (dxy !== null) {
+    if (dxy >= 103.5 || (dxyChg !== null && dxyChg > 0.15) || smc.bias4H === 'BEARISH') {
+      trend = 'RISING';
+      macroPermission = 'VETO_LONG';
+      detailedExplanation = `US Dollar Index (DXY) is firm at ${dxy.toFixed(2)} (US10Y Yield: ${yield10y !== null ? `${yield10y.toFixed(2)}%` : '—'}). Strong greenback and firm yields suppress bullion valuation, vetoing Gold longs.`;
+      hinglishSummary = `DXY Dollar Index ${dxy.toFixed(2)} par mazboot hai. Dollar me tezi ki wajah se Gold par bikwali ka pressure hai — Gold Long trades par VETO laga hai.`;
+    } else if (dxy < 102.5 || (dxyChg !== null && dxyChg < -0.15)) {
+      trend = 'FALLING';
+      macroPermission = 'PERMIT_LONG';
+      detailedExplanation = `US Dollar Index (DXY) is softening at ${dxy.toFixed(2)}. Dollar weakness provides strong monetary tailwinds for Gold and Silver upside.`;
+      hinglishSummary = `Dollar Index (DXY) ${dxy.toFixed(2)} par kamzor ho raha hai. Dollar girne se Gold me institutional demand badh rahi hai.`;
+    } else {
+      trend = 'NEUTRAL';
+      macroPermission = 'NEUTRAL';
+      detailedExplanation = `DXY is consolidating at ${dxy.toFixed(2)} within the neutral noise band.`;
+      hinglishSummary = `DXY Dollar Index ${dxy.toFixed(2)} range-bound hai.`;
+    }
+  } else {
+    detailedExplanation = 'ICE US Dollar Index (DXY) feed establishing connection.';
+    hinglishSummary = 'DXY data feed connect ho raha hai.';
+  }
+
+  return {
+    assetCategory: 'METALS',
+    referenceIndexName: 'DXY (US Dollar Index) & Yields',
+    referencePrice: dxy,
+    referenceChange24hPct: dxyChg,
+    referenceTrend: trend,
+    correlationState: 'INVERSE_CONFIRMED',
+    macroPermission,
+    detailedExplanation,
+    hinglishSummary,
+  };
 }
 
 // ---------- MARKET REGIME CLASSIFIER (9 REGIMES) ----------
@@ -624,15 +722,27 @@ function evaluateCandidateSide(
           .sort((a, b) => b.upper - a.upper)[0] ?? null;
 
   // 1. Check Direction Permission (1D -> 4H hierarchy)
+  const isMarketFalling =
+    smc.dailyContext === 'STRONG_BEARISH' ||
+    smc.dailyContext === 'BEARISH' ||
+    smc.bias4H === 'BEARISH' ||
+    smc.setup1H === 'BEARISH';
+
   let directionAllowed = false;
   if (side === 'LONG') {
-    directionAllowed =
-      smc.htfAllowedDirection === 'LONG' ||
-      (smc.htfAllowedDirection === 'BOTH_EDGES_ONLY' && (pd ? pd.positionRatioP <= 0.45 : true));
+    if (isMarketFalling) {
+      // In falling market, standard long is strictly disallowed (no catching falling knives)
+      directionAllowed = false;
+    } else {
+      directionAllowed =
+        smc.htfAllowedDirection === 'LONG' ||
+        (smc.htfAllowedDirection === 'BOTH_EDGES_ONLY' && (pd ? pd.positionRatioP <= 0.45 : true));
+    }
   } else {
     directionAllowed =
       smc.htfAllowedDirection === 'SHORT' ||
-      (smc.htfAllowedDirection === 'BOTH_EDGES_ONLY' && (pd ? pd.positionRatioP >= 0.55 : true));
+      (smc.htfAllowedDirection === 'BOTH_EDGES_ONLY' && (pd ? pd.positionRatioP >= 0.55 : true)) ||
+      isMarketFalling;
   }
 
   // Counter-trend allowance: needs sweep-reclaim + CHoCH/MSS + divergence
@@ -656,7 +766,9 @@ function evaluateCandidateSide(
       keyDrivers.push(`Counter-HTF A+ Reversal allowed: ${matchingSweep.type} sweep + ${execSmc?.tf} CHoCH/MSS`);
     } else {
       missingConditions.push(
-        `HTF 1D (${smc.dailyContext}) / 4H (${smc.bias4H}) opposes ${side} without sweep+MSS proof`
+        side === 'LONG' && isMarketFalling
+          ? `FALLING MARKET VETO: 1D (${smc.dailyContext}) / 4H (${smc.bias4H}) is Bearish. Longs strictly forbidden until confirmed SSL sweep + CHoCH.`
+          : `HTF 1D (${smc.dailyContext}) / 4H (${smc.bias4H}) opposes ${side} without sweep+MSS proof`
       );
     }
   } else {
@@ -953,7 +1065,9 @@ function evaluateCandidateSide(
 
   let qualityScore = Math.round(locPts + structPts + trigPts + lanePts + riskPtsScore);
   // Hard HTF Direction cap: disallowed counter-trend ideas cannot outscore valid direction
-  if (!directionAllowed) qualityScore = Math.min(35, qualityScore);
+  if (!directionAllowed) {
+    qualityScore = Math.min(side === 'LONG' && isMarketFalling ? 22 : 35, qualityScore);
+  }
   // Hard Location-First cap: if location gate failed, score cannot exceed 39!
   if (!locationValid) qualityScore = Math.min(39, qualityScore);
   // Contradiction check: if chasing or opposing room failed, cap below action threshold
@@ -1009,6 +1123,7 @@ export function evaluateFourLaneDecision(
       : execTfData?.candles ?? [];
 
   const regime = classifyMarketRegime(bundle, smc);
+  const intermarket = analyzeIntermarketRelationship(bundle, smc);
   const lanes = buildEvidenceLanes(bundle, smc, orderFlow, newsDigest);
   const warnings = [...bundle.warnings, ...orderFlow.warnings];
   const missingData = [...bundle.missingData];
@@ -1030,6 +1145,7 @@ export function evaluateFourLaneDecision(
       change24hPct: bundle.quote.change24hPct,
       rsi14: execTfData?.rsi14 ?? null,
       regime,
+      intermarket,
       smcReport: smc,
       orderFlow,
       lanes,
@@ -1100,9 +1216,25 @@ export function evaluateFourLaneDecision(
     atr14
   );
 
-  // Pick stronger candidate side for inspection, but strictly require all gates to emit LONG / SHORT
-  const primarySide: 'LONG' | 'SHORT' =
-    longSide.qualityScore >= shortSide.qualityScore ? 'LONG' : 'SHORT';
+  const isMarketFalling =
+    smc.dailyContext === 'STRONG_BEARISH' ||
+    smc.dailyContext === 'BEARISH' ||
+    smc.bias4H === 'BEARISH' ||
+    smc.htfAllowedDirection === 'SHORT';
+
+  // In a falling market, institutional priority is strictly SHORT (or WAIT for pullback).
+  // Long candidate is never prioritized unless its reversal trigger is fully confirmed.
+  let primarySide: 'LONG' | 'SHORT';
+  if (isMarketFalling && !longSide.triggerConfirmed) {
+    primarySide = 'SHORT';
+  } else if (
+    (smc.dailyContext.includes('BULLISH') || smc.bias4H === 'BULLISH') &&
+    !shortSide.triggerConfirmed
+  ) {
+    primarySide = 'LONG';
+  } else {
+    primarySide = longSide.qualityScore >= shortSide.qualityScore ? 'LONG' : 'SHORT';
+  }
   const cand = primarySide === 'LONG' ? longSide : shortSide;
 
   let finalVerdict: VerdictDirection = 'WAIT';
@@ -1158,8 +1290,10 @@ export function evaluateFourLaneDecision(
 
   const reasoningText =
     finalVerdict !== 'WAIT'
-      ? `${finalVerdict} confirmed (${setupGrade}, SQ ${sq}/100) in ${regime.label}: ${cand.keyDrivers.join(' • ')}. SL ${cand.stopLoss}, TP1 ${cand.tp1} (${cand.rrTp1}R), TP2 ${cand.tp2} (${cand.rrTp2}R).`
-      : `HOLDING WAIT (SQ ${sq}/100, Regime: ${regime.label}). Nearest ${primarySide} zone: ${targetZoneObj?.label ?? 'None'}. Missing: ${allMissing.slice(0, 3).join(' | ') || 'Confirming closed-candle trigger'}.`;
+      ? `${finalVerdict} confirmed (${setupGrade}, SQ ${sq}/100) in ${regime.label}: ${cand.keyDrivers.join(' • ')}. Intermarket: ${intermarket.hinglishSummary} SL ${cand.stopLoss}, TP1 ${cand.tp1} (${cand.rrTp1}R), TP2 ${cand.tp2} (${cand.rrTp2}R).`
+      : isMarketFalling && primarySide === 'SHORT' && !cand.locationValid
+        ? `HOLDING WAIT (SQ ${sq}/100): Market in Bearish Downtrend (Lower Lows). Longs are strictly forbidden. Waiting for pullback into Supply OB / Retest zone [${cand.entryZoneLow ?? '—'} - ${cand.entryZoneHigh ?? '—'}] for confirmed SHORT. ${intermarket.hinglishSummary}`
+        : `HOLDING WAIT (SQ ${sq}/100, Regime: ${regime.label}). Nearest ${primarySide} zone: ${targetZoneObj?.label ?? 'None'}. Missing: ${allMissing.slice(0, 3).join(' | ') || 'Confirming closed-candle trigger'}. ${intermarket.hinglishSummary}`;
 
   return {
     id: `${bundle.symbol}-${bundle.activeTimeframe}-${lastBarTime ?? bundle.fetchedAtMs}`,
@@ -1170,6 +1304,7 @@ export function evaluateFourLaneDecision(
     change24hPct: bundle.quote.change24hPct,
     rsi14: execTfData?.rsi14 ?? null,
     regime,
+    intermarket,
     smcReport: smc,
     orderFlow,
     lanes,

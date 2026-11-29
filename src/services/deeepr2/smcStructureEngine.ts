@@ -9,6 +9,7 @@ import {
   PremiumDiscountMap,
   SmcMultiTimeframeReport,
   SmcTimeframeAnalysis,
+  SmcTrendline,
   StructureEvent,
   SwingLabel,
   SwingPoint,
@@ -78,6 +79,137 @@ function detectSwings(
   }
 
   return raw;
+}
+
+function detectTrendlines(
+  candles: OhlcCandle[],
+  swings: SwingPoint[],
+  tf: DeeeprTimeframe,
+  atr: number
+): SmcTrendline[] {
+  const result: SmcTrendline[] = [];
+  if (candles.length < 20 || swings.length < 3) return result;
+
+  const lastBar = candles[candles.length - 1];
+  const lastPrice = lastBar.close;
+
+  // 1. Ascending Support Trendline (from Swing Lows)
+  const swingLows = swings.filter((s) => s.kind === 'LOW' && s.index < candles.length - 1);
+  if (swingLows.length >= 2) {
+    const recentLows = swingLows.slice(-6);
+    let bestAsc: SmcTrendline | null = null;
+    let maxTouches = 0;
+
+    for (let i = 0; i < recentLows.length - 1; i++) {
+      for (let j = i + 1; j < recentLows.length; j++) {
+        const s1 = recentLows[i];
+        const s2 = recentLows[j];
+        if (s2.time <= s1.time || s2.price <= s1.price) continue; // must be ascending
+
+        const slope = (s2.price - s1.price) / (s2.time - s1.time);
+        let touches = 2;
+        let violated = false;
+
+        // Check bars between and after
+        for (let k = s1.index; k < candles.length; k++) {
+          const c = candles[k];
+          const lineP = s1.price + slope * (c.time - s1.time);
+          if (c.close < lineP - 0.3 * atr) {
+            // Closed significantly below trendline prior to touch 2
+            if (k < s2.index) {
+              violated = true;
+              break;
+            }
+          }
+          if (k !== s1.index && k !== s2.index && Math.abs(c.low - lineP) <= 0.25 * atr) {
+            touches++;
+          }
+        }
+
+        if (!violated && touches >= 2) {
+          const curLineP = s1.price + slope * (lastBar.time - s1.time);
+          const broken = lastPrice < curLineP - 0.2 * atr;
+          if (touches > maxTouches) {
+            maxTouches = touches;
+            bestAsc = {
+              id: `tl-asc-${tf}-${s1.time}`,
+              kind: 'SUPPORT_ASCENDING',
+              tf,
+              startTime: s1.time,
+              startPrice: s1.price,
+              endTime: lastBar.time,
+              endPrice: Number(curLineP.toFixed(2)),
+              slope,
+              touches,
+              broken,
+              active: !broken,
+              label: `${tf} Ascending Support (${touches}T)`,
+            };
+          }
+        }
+      }
+    }
+    if (bestAsc) result.push(bestAsc);
+  }
+
+  // 2. Descending Resistance Trendline (from Swing Highs)
+  const swingHighs = swings.filter((s) => s.kind === 'HIGH' && s.index < candles.length - 1);
+  if (swingHighs.length >= 2) {
+    const recentHighs = swingHighs.slice(-6);
+    let bestDesc: SmcTrendline | null = null;
+    let maxTouches = 0;
+
+    for (let i = 0; i < recentHighs.length - 1; i++) {
+      for (let j = i + 1; j < recentHighs.length; j++) {
+        const s1 = recentHighs[i];
+        const s2 = recentHighs[j];
+        if (s2.time <= s1.time || s2.price >= s1.price) continue; // must be descending
+
+        const slope = (s2.price - s1.price) / (s2.time - s1.time);
+        let touches = 2;
+        let violated = false;
+
+        for (let k = s1.index; k < candles.length; k++) {
+          const c = candles[k];
+          const lineP = s1.price + slope * (c.time - s1.time);
+          if (c.close > lineP + 0.3 * atr) {
+            if (k < s2.index) {
+              violated = true;
+              break;
+            }
+          }
+          if (k !== s1.index && k !== s2.index && Math.abs(c.high - lineP) <= 0.25 * atr) {
+            touches++;
+          }
+        }
+
+        if (!violated && touches >= 2) {
+          const curLineP = s1.price + slope * (lastBar.time - s1.time);
+          const broken = lastPrice > curLineP + 0.2 * atr;
+          if (touches > maxTouches) {
+            maxTouches = touches;
+            bestDesc = {
+              id: `tl-desc-${tf}-${s1.time}`,
+              kind: 'RESISTANCE_DESCENDING',
+              tf,
+              startTime: s1.time,
+              startPrice: s1.price,
+              endTime: lastBar.time,
+              endPrice: Number(curLineP.toFixed(2)),
+              slope,
+              touches,
+              broken,
+              active: !broken,
+              label: `${tf} Descending Resistance (${touches}T)`,
+            };
+          }
+        }
+      }
+    }
+    if (bestDesc) result.push(bestDesc);
+  }
+
+  return result;
 }
 
 function computeVolumeProfileAndVwap(candles: OhlcCandle[]): VolumeProfileLevels {
@@ -1140,6 +1272,8 @@ export function analyzeSingleTimeframeSmc(
     notes.push(`Range Position p=${(premiumDiscount.positionRatioP * 100).toFixed(1)}% (${premiumDiscount.zoneLabel})`);
   }
 
+  const trendlines = detectTrendlines(candles, allSwings, tf, atr);
+
   return {
     tf,
     trend,
@@ -1150,6 +1284,7 @@ export function analyzeSingleTimeframeSmc(
     events: events.slice(-12),
     zones: validZones.slice(0, 14),
     liquidityPools: liquidityPools.slice(0, 16),
+    trendlines,
     premiumDiscount,
     volumeProfile,
     displacementDetected,
@@ -1358,6 +1493,28 @@ export function analyzeMultiTimeframeSmc(
       touches: 1,
     });
   }
+  if (validDemands[0]) {
+    keySrLevels.push({
+      level: validDemands[0].upper,
+      kind: 'SUPPORT',
+      tf: validDemands[0].tf,
+      touches: validDemands[0].touchCount,
+    });
+  }
+  if (validSupplies[0]) {
+    keySrLevels.push({
+      level: validSupplies[0].lower,
+      kind: 'RESISTANCE',
+      tf: validSupplies[0].tf,
+      touches: validSupplies[0].touchCount,
+    });
+  }
+
+  const pooledTrendlines: SmcTrendline[] = [
+    ...(aExec?.trendlines ?? []),
+    ...(a1h?.trendlines ?? []),
+    ...(a4h?.trendlines ?? []),
+  ].filter((tl, idx, arr) => arr.findIndex((t) => t.id === tl.id) === idx);
 
   return {
     symbol,
@@ -1372,6 +1529,7 @@ export function analyzeMultiTimeframeSmc(
     nearestValidDemand: validDemands[0] ?? null,
     nearestValidSupply: validSupplies[0] ?? null,
     activeLiquiditySweep: allSweeps[0] ?? null,
+    trendlines: pooledTrendlines,
     keySrLevels,
     summary: `1D: ${dailyContext} | 4H: ${bias4H} | 1H: ${setup1H} | 15M: ${trigger15M} (Align ${alignmentScore}/100, Allowed: ${htfAllowedDirection})`,
   };

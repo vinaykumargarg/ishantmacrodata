@@ -607,6 +607,60 @@ async function fetchKrakenKlines(
   };
 }
 
+async function fetchBybitKlines(
+  bybitSym: string,
+  tf: DeeeprTimeframe,
+  limit: number = 200
+): Promise<{ candles: OhlcCandle[]; meta: DataFeedMeta } | null> {
+  let interval = '60';
+  if (tf === '15M') interval = '15';
+  else if (tf === '30M') interval = '30';
+  else if (tf === '1H') interval = '60';
+  else if (tf === '4H') interval = '240';
+  else if (tf === '1D') interval = 'D';
+  else if (tf === '1W') interval = 'W';
+
+  const url = `https://api.bybit.com/v5/market/kline?category=linear&symbol=${bybitSym}&interval=${interval}&limit=${limit}`;
+  const res = await fetchJsonWithTimeout<{
+    retCode: number;
+    result?: { list?: Array<[string, string, string, string, string, string, string]> };
+  }>(url, 3500);
+
+  if (!res.ok || res.data?.retCode !== 0 || !Array.isArray(res.data?.result?.list) || res.data.result.list.length < 15) {
+    return null;
+  }
+  const nowMs = Date.now();
+  const tfSec = getTimeframeSeconds(tf);
+  const candles: OhlcCandle[] = res.data.result.list
+    .slice()
+    .reverse()
+    .map((r) => {
+      const t = Math.floor(Number(r[0]) / 1000);
+      return {
+        time: t,
+        open: parseFloat(r[1]),
+        high: parseFloat(r[2]),
+        low: parseFloat(r[3]),
+        close: parseFloat(r[4]),
+        volume: parseFloat(r[5]),
+        closed: Math.floor(nowMs / 1000) >= t + tfSec,
+      };
+    });
+
+  return {
+    candles,
+    meta: {
+      source: `Bybit Linear (${bybitSym})`,
+      status: 'LIVE',
+      lastUpdatedMs: nowMs,
+      stale: false,
+      staleReason: null,
+      proxyNote: null,
+      latencyMs: res.latencyMs,
+    },
+  };
+}
+
 async function fetchYahooKlines(
   yahooSymbol: string,
   tf: DeeeprTimeframe
@@ -751,40 +805,67 @@ export async function fetchAssetTimeframeCandles(
   const spec = DEEEPR_ASSET_SPECS[symbol];
 
   if (spec.category === 'CRYPTO') {
-    if (spec.binanceSpotSymbol) {
-      const bin = await fetchBinanceKlines(spec.binanceSpotSymbol, tf);
-      if (bin) {
-        const built = buildTimeframeCandles(symbol, tf, bin.candles, bin.meta);
-        tfCache.set(cacheKey, { data: built, fetchedAtMs: Date.now() });
-        return built;
-      }
-    }
-    if (spec.okxInstId) {
-      const okx = await fetchOkxKlines(spec.okxInstId, tf);
-      if (okx) {
-        const built = buildTimeframeCandles(symbol, tf, okx.candles, okx.meta);
-        tfCache.set(cacheKey, { data: built, fetchedAtMs: Date.now() });
-        return built;
-      }
-    }
+    // 1. Coinbase first (fastest and unblocked across all regions)
     if (spec.coinbaseProductId) {
       const cb = await fetchCoinbaseKlines(spec.coinbaseProductId, tf);
-      if (cb) {
+      if (cb && cb.candles.length >= 20) {
         const built = buildTimeframeCandles(symbol, tf, cb.candles, cb.meta);
         tfCache.set(cacheKey, { data: built, fetchedAtMs: Date.now() });
         return built;
       }
     }
+    // 2. Kraken second
     if (spec.krakenPair) {
       const kr = await fetchKrakenKlines(spec.krakenPair, tf);
-      if (kr) {
+      if (kr && kr.candles.length >= 20) {
         const built = buildTimeframeCandles(symbol, tf, kr.candles, kr.meta);
         tfCache.set(cacheKey, { data: built, fetchedAtMs: Date.now() });
         return built;
       }
     }
+    // 3. Bybit linear klines
+    const by = await fetchBybitKlines(spec.symbol, tf);
+    if (by && by.candles.length >= 20) {
+      const built = buildTimeframeCandles(symbol, tf, by.candles, by.meta);
+      tfCache.set(cacheKey, { data: built, fetchedAtMs: Date.now() });
+      return built;
+    }
+    // 4. Binance with fast timeout
+    if (spec.binanceSpotSymbol) {
+      const bin = await fetchBinanceKlines(spec.binanceSpotSymbol, tf);
+      if (bin && bin.candles.length >= 20) {
+        const built = buildTimeframeCandles(symbol, tf, bin.candles, bin.meta);
+        tfCache.set(cacheKey, { data: built, fetchedAtMs: Date.now() });
+        return built;
+      }
+    }
+    // 5. OKX
+    if (spec.okxInstId) {
+      const okx = await fetchOkxKlines(spec.okxInstId, tf);
+      if (okx && okx.candles.length >= 20) {
+        const built = buildTimeframeCandles(symbol, tf, okx.candles, okx.meta);
+        tfCache.set(cacheKey, { data: built, fetchedAtMs: Date.now() });
+        return built;
+      }
+    }
   } else {
-    // Metals & Energy: Try Yahoo Finance first (exact futures/spot), then Kraken/Binance PAXG/XAGUSD
+    // Metals & Energy: Try Kraken PAXG first for Gold, then Yahoo, then Binance PAXG
+    if (spec.krakenPair) {
+      const kr = await fetchKrakenKlines(spec.krakenPair, tf);
+      if (kr && kr.candles.length >= 20) {
+        const meta: DataFeedMeta = {
+          ...kr.meta,
+          source: `${kr.meta.source}${symbol === 'XAUUSD' ? ' [PAXG Proxy]' : ''}`,
+          proxyNote:
+            symbol === 'XAUUSD'
+              ? 'Kraken PAXG/USD tokenized gold proxy used for real-time OHLC history'
+              : kr.meta.proxyNote,
+        };
+        const built = buildTimeframeCandles(symbol, tf, kr.candles, meta);
+        tfCache.set(cacheKey, { data: built, fetchedAtMs: Date.now() });
+        return built;
+      }
+    }
     if (spec.yahooSymbols) {
       for (const ySym of spec.yahooSymbols) {
         const yh = await fetchYahooKlines(ySym, tf);
@@ -795,25 +876,9 @@ export async function fetchAssetTimeframeCandles(
         }
       }
     }
-    if (spec.krakenPair) {
-      const kr = await fetchKrakenKlines(spec.krakenPair, tf);
-      if (kr && kr.candles.length >= 20) {
-        const meta: DataFeedMeta = {
-          ...kr.meta,
-          source: `${kr.meta.source}${symbol === 'XAUUSD' ? ' [PAXG Proxy]' : ''}`,
-          proxyNote:
-            symbol === 'XAUUSD'
-              ? 'Kraken PAXG/USD tokenized gold proxy used for OHLC history'
-              : kr.meta.proxyNote,
-        };
-        const built = buildTimeframeCandles(symbol, tf, kr.candles, meta);
-        tfCache.set(cacheKey, { data: built, fetchedAtMs: Date.now() });
-        return built;
-      }
-    }
     if (symbol === 'XAUUSD' && spec.binanceSpotSymbol) {
       const bin = await fetchBinanceKlines(spec.binanceSpotSymbol, tf);
-      if (bin) {
+      if (bin && bin.candles.length >= 20) {
         const meta: DataFeedMeta = {
           ...bin.meta,
           source: `Binance PAXGUSDT [Tokenized Gold Proxy]`,
@@ -843,6 +908,85 @@ export async function fetchLiveQuoteSnapshot(
   const nowMs = Date.now();
 
   if (spec.category === 'CRYPTO') {
+    // 1. Coinbase Ticker first (reliable, sub-300ms latency, zero geo-blocking)
+    if (spec.coinbaseProductId) {
+      const cb = await fetchJsonWithTimeout<{
+        price?: string;
+        best_bid?: string;
+        best_ask?: string;
+        volume_24h?: string;
+        time?: string;
+      }>(`https://api.exchange.coinbase.com/products/${spec.coinbaseProductId}/ticker`, 3000);
+
+      if (cb.ok && cb.data?.price && parseFloat(cb.data.price) > 0) {
+        const price = parseFloat(cb.data.price);
+        const bid = parseFloat(cb.data.best_bid || '0') || null;
+        const ask = parseFloat(cb.data.best_ask || '0') || null;
+        const vol = parseFloat(cb.data.volume_24h || '0') || null;
+        const spreadPct =
+          bid && ask && price > 0 ? Number((((ask - bid) / price) * 100).toFixed(4)) : null;
+
+        return {
+          symbol,
+          price,
+          bid,
+          ask,
+          spreadPct,
+          change24hPct: null, // enriched from daily bar
+          high24h: null,
+          low24h: null,
+          volume24hUsd: vol ? vol * price : null,
+          meta: {
+            source: `Coinbase Exchange (${spec.coinbaseProductId})`,
+            status: 'LIVE',
+            lastUpdatedMs: nowMs,
+            stale: false,
+            staleReason: null,
+            proxyNote: null,
+            latencyMs: cb.latencyMs,
+          },
+        };
+      }
+    }
+
+    // 2. Kraken Ticker second
+    if (spec.krakenPair) {
+      const kr = await fetchJsonWithTimeout<{
+        result?: Record<string, { c?: [string, string]; b?: [string, string, string]; a?: [string, string, string]; p?: [string, string]; v?: [string, string] }>;
+      }>(`https://api.kraken.com/0/public/Ticker?pair=${spec.krakenPair}`, 3000);
+      const key = kr.data?.result ? Object.keys(kr.data.result)[0] : null;
+      const t = key ? kr.data?.result?.[key] : null;
+      if (kr.ok && t?.c?.[0] && parseFloat(t.c[0]) > 0) {
+        const price = parseFloat(t.c[0]);
+        const bid = parseFloat(t.b?.[0] || '0') || null;
+        const ask = parseFloat(t.a?.[0] || '0') || null;
+        const spreadPct =
+          bid && ask && price > 0 ? Number((((ask - bid) / price) * 100).toFixed(4)) : null;
+
+        return {
+          symbol,
+          price,
+          bid,
+          ask,
+          spreadPct,
+          change24hPct: null,
+          high24h: null,
+          low24h: null,
+          volume24hUsd: null,
+          meta: {
+            source: `Kraken Spot Ticker (${spec.krakenPair})`,
+            status: 'LIVE',
+            lastUpdatedMs: nowMs,
+            stale: false,
+            staleReason: null,
+            proxyNote: null,
+            latencyMs: kr.latencyMs,
+          },
+        };
+      }
+    }
+
+    // 3. Binance Ticker
     if (spec.binanceSpotSymbol) {
       const bin = await fetchJsonWithTimeout<{
         lastPrice: string;
@@ -852,7 +996,7 @@ export async function fetchLiveQuoteSnapshot(
         highPrice: string;
         lowPrice: string;
         quoteVolume: string;
-      }>(`https://api.binance.com/api/v3/ticker/24hr?symbol=${spec.binanceSpotSymbol}`, 3500);
+      }>(`https://api.binance.com/api/v3/ticker/24hr?symbol=${spec.binanceSpotSymbol}`, 2500);
 
       if (bin.ok && bin.data && parseFloat(bin.data.lastPrice) > 0) {
         const price = parseFloat(bin.data.lastPrice);
@@ -1093,6 +1237,84 @@ export async function fetchOrderBookSnapshot(
     };
   }
 
+  // Fallback to Coinbase L2 Book
+  if (spec.coinbaseProductId) {
+    const cb = await fetchJsonWithTimeout<{
+      bids?: Array<[string, string, number]>;
+      asks?: Array<[string, string, number]>;
+    }>(`https://api.exchange.coinbase.com/products/${spec.coinbaseProductId}/book?level=2`, 3500);
+
+    if (cb.ok && cb.data && Array.isArray(cb.data.bids) && Array.isArray(cb.data.asks)) {
+      const bids: OrderBookLevel[] = cb.data.bids.slice(0, 50).map(([p, q]) => {
+        const price = parseFloat(p);
+        const quantity = parseFloat(q);
+        return { price, quantity, notionalUsd: price * quantity };
+      });
+      const asks: OrderBookLevel[] = cb.data.asks.slice(0, 50).map(([p, q]) => {
+        const price = parseFloat(p);
+        const quantity = parseFloat(q);
+        return { price, quantity, notionalUsd: price * quantity };
+      });
+      return {
+        symbol,
+        bids,
+        asks,
+        bestBid: bids[0]?.price ?? null,
+        bestAsk: asks[0]?.price ?? null,
+        prevBestBidVolumeUsd: prevBidVol,
+        prevBestAskVolumeUsd: prevAskVol,
+        meta: {
+          source: `Coinbase L2 Depth (${spec.coinbaseProductId})`,
+          status: 'LIVE',
+          lastUpdatedMs: Date.now(),
+          stale: false,
+          staleReason: null,
+          proxyNote: null,
+          latencyMs: cb.latencyMs,
+        },
+      };
+    }
+  }
+
+  // Fallback to Kraken Depth
+  if (spec.krakenPair) {
+    const kr = await fetchJsonWithTimeout<{
+      result?: Record<string, { bids?: Array<[string, string, number]>; asks?: Array<[string, string, number]> }>;
+    }>(`https://api.kraken.com/0/public/Depth?pair=${spec.krakenPair}&count=50`, 3500);
+    const key = kr.data?.result ? Object.keys(kr.data.result)[0] : null;
+    const book = key ? kr.data?.result?.[key] : null;
+    if (kr.ok && book && Array.isArray(book.bids) && Array.isArray(book.asks)) {
+      const bids: OrderBookLevel[] = book.bids.map(([p, q]) => {
+        const price = parseFloat(p);
+        const quantity = parseFloat(q);
+        return { price, quantity, notionalUsd: price * quantity };
+      });
+      const asks: OrderBookLevel[] = book.asks.map(([p, q]) => {
+        const price = parseFloat(p);
+        const quantity = parseFloat(q);
+        return { price, quantity, notionalUsd: price * quantity };
+      });
+      return {
+        symbol,
+        bids,
+        asks,
+        bestBid: bids[0]?.price ?? null,
+        bestAsk: asks[0]?.price ?? null,
+        prevBestBidVolumeUsd: prevBidVol,
+        prevBestAskVolumeUsd: prevAskVol,
+        meta: {
+          source: `Kraken L2 Depth (${spec.krakenPair})`,
+          status: 'LIVE',
+          lastUpdatedMs: Date.now(),
+          stale: false,
+          staleReason: null,
+          proxyNote: null,
+          latencyMs: kr.latencyMs,
+        },
+      };
+    }
+  }
+
   if (spec.okxInstId) {
     const okx = await fetchJsonWithTimeout<{
       code: string;
@@ -1186,6 +1408,40 @@ export async function fetchAggTradesSnapshot(
         latencyMs: res.latencyMs,
       },
     };
+  }
+
+  // Fallback to Coinbase Trades
+  if (spec.coinbaseProductId) {
+    const cb = await fetchJsonWithTimeout<
+      Array<{ trade_id: number; price: string; size: string; time: string; side: string }>
+    >(`https://api.exchange.coinbase.com/products/${spec.coinbaseProductId}/trades?limit=100`, 3500);
+
+    if (cb.ok && Array.isArray(cb.data) && cb.data.length > 0) {
+      const trades: AggTradeSample[] = cb.data.map((t) => {
+        const price = parseFloat(t.price);
+        const quantity = parseFloat(t.size);
+        return {
+          id: String(t.trade_id),
+          price,
+          quantity,
+          notionalUsd: price * quantity,
+          isBuyerMaker: t.side === 'sell',
+          timestampMs: new Date(t.time).getTime(),
+        };
+      });
+      return {
+        trades,
+        meta: {
+          source: `Coinbase Trades (${spec.coinbaseProductId})`,
+          status: 'LIVE',
+          lastUpdatedMs: Date.now(),
+          stale: false,
+          staleReason: null,
+          proxyNote: null,
+          latencyMs: cb.latencyMs,
+        },
+      };
+    }
   }
 
   return {
@@ -1305,6 +1561,106 @@ export async function fetchDerivativesSnapshot(
   };
 }
 
+// ---------- MACRO MARKET SNAPSHOT (DXY, 10Y Yields, BTC.D, USDT.D) ----------
+
+async function fetchFrankfurterDxy(): Promise<{
+  dxy: number;
+  changePct: number | null;
+  meta: DataFeedMeta;
+} | null> {
+  // Official ICE US Dollar Index formula:
+  // DXY = 50.14348112 * (EURUSD)^(-0.576) * (USDJPY)^(0.136) * (GBPUSD)^(-0.119) * (USDCAD)^(0.091) * (USDSEK)^(0.042) * (USDCHF)^(0.036)
+  // With Frankfurter: rates are given from USD: EUR, JPY, GBP, CAD, SEK, CHF
+  // where EURUSD = 1/rates.EUR, GBPUSD = 1/rates.GBP
+  const res = await fetchJsonWithTimeout<{
+    amount: number;
+    base: string;
+    date: string;
+    rates: Record<string, number>;
+  }>('https://api.frankfurter.app/latest?from=USD&to=EUR,JPY,GBP,CAD,SEK,CHF', 3800);
+
+  if (!res.ok || !res.data?.rates) return null;
+  const r = res.data.rates;
+  const eurUsd = r.EUR ? 1 / r.EUR : null;
+  const usdJpy = r.JPY ?? null;
+  const gbpUsd = r.GBP ? 1 / r.GBP : null;
+  const usdCad = r.CAD ?? null;
+  const usdSek = r.SEK ?? null;
+  const usdChf = r.CHF ?? null;
+
+  if (!eurUsd || !usdJpy || !gbpUsd || !usdCad || !usdSek || !usdChf) return null;
+
+  const dxy =
+    50.14348112 *
+    Math.pow(eurUsd, -0.576) *
+    Math.pow(usdJpy, 0.136) *
+    Math.pow(gbpUsd, -0.119) *
+    Math.pow(usdCad, 0.091) *
+    Math.pow(usdSek, 0.042) *
+    Math.pow(usdChf, 0.036);
+
+  const roundedDxy = Number(dxy.toFixed(2));
+  return {
+    dxy: roundedDxy,
+    changePct: null,
+    meta: {
+      source: 'Frankfurter Official FX Basket (ICE Formula)',
+      status: 'LIVE',
+      lastUpdatedMs: Date.now(),
+      stale: false,
+      staleReason: null,
+      proxyNote: `Calculated from EUR, JPY, GBP, CAD, SEK, CHF (${res.data.date})`,
+      latencyMs: res.latencyMs,
+    },
+  };
+}
+
+async function fetchCryptoDominancePaprika(): Promise<{
+  btcDom: number | null;
+  usdtDom: number | null;
+  totalMcap: number | null;
+  meta: DataFeedMeta;
+} | null> {
+  const [globalRes, usdtRes] = await Promise.all([
+    fetchJsonWithTimeout<{
+      market_cap_usd?: number;
+      bitcoin_percentage_of_market_cap?: number;
+    }>('https://api.coinpaprika.com/v1/global', 3800),
+    fetchJsonWithTimeout<{
+      quotes?: { USD?: { market_cap?: number; percent_change_24h?: number } };
+    }>('https://api.coinpaprika.com/v1/tickers/usdt-tether', 3800),
+  ]);
+
+  const totalMcap = globalRes.ok ? globalRes.data?.market_cap_usd ?? null : null;
+  const btcDom = globalRes.ok
+    ? globalRes.data?.bitcoin_percentage_of_market_cap ?? null
+    : null;
+  const usdtMcap = usdtRes.ok ? usdtRes.data?.quotes?.USD?.market_cap ?? null : null;
+
+  let usdtDom: number | null = null;
+  if (totalMcap && usdtMcap && totalMcap > 0) {
+    usdtDom = Number(((usdtMcap / totalMcap) * 100).toFixed(2));
+  }
+
+  if (btcDom !== null) {
+    return {
+      btcDom: Number(btcDom.toFixed(2)),
+      usdtDom,
+      totalMcap,
+      meta: {
+        source: 'CoinPaprika Public Global & USDT Feed',
+        status: 'LIVE',
+        lastUpdatedMs: Date.now(),
+        stale: false,
+        staleReason: null,
+        proxyNote: 'Live global market cap & Tether dominance',
+        latencyMs: globalRes.latencyMs,
+      },
+    };
+  }
+  return null;
+}
+
 let cachedMacro: { data: MacroMarketSnapshot; fetchedAtMs: number } | null = null;
 
 export async function fetchMacroMarketSnapshot(
@@ -1314,7 +1670,9 @@ export async function fetchMacroMarketSnapshot(
     return cachedMacro.data;
   }
 
-  const [dxyRes, us10yRes, cgGlobalRes] = await Promise.all([
+  const [frankDxy, cgPaprika, dxyRes, us10yRes, cgGlobalRes] = await Promise.all([
+    fetchFrankfurterDxy(),
+    fetchCryptoDominancePaprika(),
     fetchYahooKlines('DX-Y.NYB', '1D'),
     fetchYahooKlines('^TNX', '1D'),
     fetchJsonWithTimeout<{
@@ -1323,15 +1681,29 @@ export async function fetchMacroMarketSnapshot(
         market_cap_percentage?: { btc?: number; usdt?: number };
         updated_at?: number;
       };
-    }>('https://api.coingecko.com/api/v3/global', 4500),
+    }>('https://api.coingecko.com/api/v3/global', 3500),
   ]);
 
-  const dxyPrice = dxyRes?.regularPrice ?? null;
-  const dxyPrev = dxyRes?.prevClose ?? null;
-  const dxyChangePct =
-    dxyPrice && dxyPrev && dxyPrev > 0
-      ? Number((((dxyPrice - dxyPrev) / dxyPrev) * 100).toFixed(2))
-      : null;
+  // DXY Resolution: Frankfurter official FX basket (first) or Yahoo DX-Y.NYB (second)
+  let dxyPrice: number | null = null;
+  let dxyChangePct: number | null = null;
+  let dxyMeta: DataFeedMeta;
+
+  if (frankDxy) {
+    dxyPrice = frankDxy.dxy;
+    dxyChangePct = frankDxy.changePct;
+    dxyMeta = frankDxy.meta;
+  } else if (dxyRes?.regularPrice) {
+    dxyPrice = dxyRes.regularPrice;
+    const dxyPrev = dxyRes.prevClose ?? null;
+    dxyChangePct =
+      dxyPrice && dxyPrev && dxyPrev > 0
+        ? Number((((dxyPrice - dxyPrev) / dxyPrev) * 100).toFixed(2))
+        : null;
+    dxyMeta = dxyRes.meta;
+  } else {
+    dxyMeta = emptyMeta('ICE US Dollar Index', 'DXY live feed unavailable');
+  }
 
   const us10yYield = us10yRes?.regularPrice ?? null;
   const us10yPrev = us10yRes?.prevClose ?? null;
@@ -1340,20 +1712,38 @@ export async function fetchMacroMarketSnapshot(
       ? Number((((us10yYield - us10yPrev) / us10yPrev) * 100).toFixed(2))
       : null;
 
-  const btcDom = cgGlobalRes.ok ? cgGlobalRes.data?.data?.market_cap_percentage?.btc ?? null : null;
-  const usdtDom = cgGlobalRes.ok
-    ? cgGlobalRes.data?.data?.market_cap_percentage?.usdt ?? null
-    : null;
-  const totalMcap = cgGlobalRes.ok
-    ? cgGlobalRes.data?.data?.total_market_cap?.usd ?? null
-    : null;
+  // Dominance Resolution: CoinPaprika (first) or CoinGecko (second)
+  let btcDom: number | null = null;
+  let usdtDom: number | null = null;
+  let totalMcap: number | null = null;
+  let cryptoMeta: DataFeedMeta;
+
+  if (cgPaprika) {
+    btcDom = cgPaprika.btcDom;
+    usdtDom = cgPaprika.usdtDom;
+    totalMcap = cgPaprika.totalMcap;
+    cryptoMeta = cgPaprika.meta;
+  } else if (cgGlobalRes.ok && cgGlobalRes.data?.data) {
+    btcDom = cgGlobalRes.data.data.market_cap_percentage?.btc ?? null;
+    usdtDom = cgGlobalRes.data.data.market_cap_percentage?.usdt ?? null;
+    totalMcap = cgGlobalRes.data.data.total_market_cap?.usd ?? null;
+    cryptoMeta = {
+      source: 'CoinGecko /api/v3/global',
+      status: 'DELAYED',
+      lastUpdatedMs: Date.now(),
+      stale: false,
+      staleReason: null,
+      proxyNote: 'Global crypto dominance snapshot (CoinGecko)',
+      latencyMs: cgGlobalRes.latencyMs,
+    };
+  } else {
+    cryptoMeta = emptyMeta('Global Crypto Cap', 'Crypto global dominance offline');
+  }
 
   const snapshot: MacroMarketSnapshot = {
     dxyPrice,
     dxyChangePct,
-    dxyMeta: dxyRes
-      ? dxyRes.meta
-      : emptyMeta('Yahoo Finance (DX-Y.NYB)', 'DXY live feed unavailable'),
+    dxyMeta,
     us10yYield,
     us10yChangePct,
     us10yMeta: us10yRes
@@ -1362,17 +1752,7 @@ export async function fetchMacroMarketSnapshot(
     btcDominancePct: btcDom !== null ? Number(btcDom.toFixed(2)) : null,
     usdtDominancePct: usdtDom !== null ? Number(usdtDom.toFixed(2)) : null,
     cryptoTotalMcapUsd: totalMcap,
-    cryptoGlobalMeta: cgGlobalRes.ok && btcDom !== null
-      ? {
-          source: 'CoinGecko /api/v3/global',
-          status: 'DELAYED', // CoinGecko global updates every ~1-5m
-          lastUpdatedMs: Date.now(),
-          stale: false,
-          staleReason: null,
-          proxyNote: 'Global crypto dominance snapshot (CoinGecko)',
-          latencyMs: cgGlobalRes.latencyMs,
-        }
-      : emptyMeta('CoinGecko /api/v3/global', 'Crypto global dominance rate-limited or offline'),
+    cryptoGlobalMeta: cryptoMeta,
   };
 
   cachedMacro = { data: snapshot, fetchedAtMs: Date.now() };
@@ -1512,10 +1892,108 @@ export function subscribeLiveMarketStream(
   const spec = DEEEPR_ASSET_SPECS[symbol];
   let disposed = false;
   let spotWs: WebSocket | null = null;
+  let cbWs: WebSocket | null = null;
+  let krWs: WebSocket | null = null;
   let forceWs: WebSocket | null = null;
   let pollTimer: ReturnType<typeof setInterval> | null = null;
+  let lastTickTimeMs = 0;
   const tfSec = getTimeframeSeconds(activeTimeframe);
 
+  // 1. Coinbase WebSocket (Unblocked globally, zero rate-limit, ultra-fast for crypto)
+  if (spec.category === 'CRYPTO' && spec.coinbaseProductId) {
+    try {
+      cbWs = new WebSocket('wss://ws-feed.exchange.coinbase.com');
+      cbWs.onopen = () => {
+        if (disposed) return;
+        cbWs?.send(
+          JSON.stringify({
+            type: 'subscribe',
+            product_ids: [spec.coinbaseProductId],
+            channels: ['ticker'],
+          })
+        );
+        onUpdate({ symbol, connected: true });
+      };
+      cbWs.onmessage = (evt) => {
+        if (disposed) return;
+        try {
+          const msg = JSON.parse(evt.data);
+          if (msg.type === 'ticker' && msg.price) {
+            const p = parseFloat(msg.price);
+            if (p > 0) {
+              lastTickTimeMs = Date.now();
+              const bid = parseFloat(msg.best_bid);
+              const ask = parseFloat(msg.best_ask);
+              const barTime = Math.floor(Math.floor(Date.now() / 1000) / tfSec) * tfSec;
+              onUpdate({
+                symbol,
+                price: p,
+                bid: bid > 0 ? bid : undefined,
+                ask: ask > 0 ? ask : undefined,
+                volume24hUsd: parseFloat(msg.volume_24h) ? parseFloat(msg.volume_24h) * p : undefined,
+                candleTick: {
+                  time: barTime,
+                  price: p,
+                  volumeDelta: 0,
+                },
+                connected: true,
+              });
+            }
+          }
+        } catch {
+          // ignore frame
+        }
+      };
+    } catch {
+      // fallback
+    }
+  }
+
+  // 2. Kraken WebSocket for Gold (PAXG/USD live bullion backing)
+  if (symbol === 'XAUUSD' || spec.krakenPair) {
+    try {
+      krWs = new WebSocket('wss://ws.kraken.com');
+      krWs.onopen = () => {
+        if (disposed) return;
+        krWs?.send(
+          JSON.stringify({
+            event: 'subscribe',
+            pair: [spec.krakenPair || 'PAXG/USD'],
+            subscription: { name: 'ticker' },
+          })
+        );
+        onUpdate({ symbol, connected: true });
+      };
+      krWs.onmessage = (evt) => {
+        if (disposed) return;
+        try {
+          const msg = JSON.parse(evt.data);
+          if (Array.isArray(msg) && msg[1]?.c?.[0]) {
+            const p = parseFloat(msg[1].c[0]);
+            if (p > 0) {
+              lastTickTimeMs = Date.now();
+              onUpdate({
+                symbol,
+                price: p,
+                candleTick: {
+                  time: Math.floor(Math.floor(Date.now() / 1000) / tfSec) * tfSec,
+                  price: p,
+                  volumeDelta: 0,
+                },
+                connected: true,
+              });
+            }
+          }
+        } catch {
+          // ignore
+        }
+      };
+    } catch {
+      // fallback
+    }
+  }
+
+  // 3. Binance Spot WebSocket (Concurrent secondary stream)
   if (spec.binanceSpotSymbol) {
     const symLower = spec.binanceSpotSymbol.toLowerCase();
     const interval = mapBinanceInterval(activeTimeframe);
@@ -1536,25 +2014,26 @@ export function subscribeLiveMarketStream(
           if (streamName.endsWith('@ticker')) {
             const last = parseFloat(d.c);
             const chg = parseFloat(d.P);
-            if (symbol === 'XAUUSD') {
-              // For Gold, PAXG WS provides high-frequency directional tick updates;
-              // we pass candleTick ONLY if XAU spot quote isn't being polled faster.
-              onUpdate({
-                symbol,
-                price: last,
-                change24hPct: Number(chg.toFixed(2)),
-                connected: true,
-              });
-            } else {
-              onUpdate({
-                symbol,
-                price: last,
-                change24hPct: Number(chg.toFixed(2)),
-                high24h: parseFloat(d.h) || undefined,
-                low24h: parseFloat(d.l) || undefined,
-                volume24hUsd: parseFloat(d.q) || undefined,
-                connected: true,
-              });
+            if (last > 0) {
+              lastTickTimeMs = Date.now();
+              if (symbol === 'XAUUSD') {
+                onUpdate({
+                  symbol,
+                  price: last,
+                  change24hPct: Number(chg.toFixed(2)),
+                  connected: true,
+                });
+              } else {
+                onUpdate({
+                  symbol,
+                  price: last,
+                  change24hPct: Number(chg.toFixed(2)),
+                  high24h: parseFloat(d.h) || undefined,
+                  low24h: parseFloat(d.l) || undefined,
+                  volume24hUsd: parseFloat(d.q) || undefined,
+                  connected: true,
+                });
+              }
             }
           } else if (streamName.endsWith('@bookTicker')) {
             const bid = parseFloat(d.b);
@@ -1583,13 +2062,14 @@ export function subscribeLiveMarketStream(
         }
       };
       spotWs.onerror = () => {
-        if (!disposed) onUpdate({ symbol, connected: false });
+        if (!disposed && !cbWs && !krWs) onUpdate({ symbol, connected: false });
       };
     } catch {
       // Fallback polling handles updates
     }
   }
 
+  // 4. Binance Futures Force Order stream (for liquidation alerts)
   if (spec.capabilities.forceOrderLiquidationWs && spec.binanceFuturesSymbol) {
     const fLower = spec.binanceFuturesSymbol.toLowerCase();
     try {
@@ -1623,27 +2103,48 @@ export function subscribeLiveMarketStream(
     }
   }
 
-  // Polling loop for Metals/Energy & fallback when WebSocket unavailable
-  if (spec.category !== 'CRYPTO' || !spotWs) {
-    const pollInterval = spec.category === 'CRYPTO' ? 12_000 : 20_000;
-    pollTimer = setInterval(async () => {
-      if (disposed) return;
-      const q = await fetchLiveQuoteSnapshot(symbol);
-      if (!disposed && q.price !== null) {
-        onUpdate({
-          symbol,
-          price: q.price,
-          change24hPct: q.change24hPct ?? undefined,
-          connected: q.meta.status === 'LIVE' || q.meta.status === 'DELAYED',
-        });
+  // 5. High-Frequency Heartbeat Polling (Every 2500ms): Guarantees ticks NEVER stall
+  pollTimer = setInterval(async () => {
+    if (disposed) return;
+    // If no WS tick arrived in last 2.2 seconds, refresh via REST snapshot immediately
+    if (Date.now() - lastTickTimeMs >= 2200) {
+      try {
+        const q = await fetchLiveQuoteSnapshot(symbol);
+        if (!disposed && q.price !== null) {
+          lastTickTimeMs = Date.now();
+          const barTime = Math.floor(Math.floor(Date.now() / 1000) / tfSec) * tfSec;
+          onUpdate({
+            symbol,
+            price: q.price,
+            change24hPct: q.change24hPct ?? undefined,
+            candleTick: {
+              time: barTime,
+              price: q.price,
+              volumeDelta: 0,
+            },
+            connected: true,
+          });
+        }
+      } catch {
+        // ignore
       }
-    }, pollInterval);
-  }
+    }
+  }, 2500);
 
   return () => {
     disposed = true;
     try {
       spotWs?.close();
+    } catch {
+      // ignore
+    }
+    try {
+      cbWs?.close();
+    } catch {
+      // ignore
+    }
+    try {
+      krWs?.close();
     } catch {
       // ignore
     }

@@ -10,10 +10,12 @@ import {
   Time,
 } from 'lightweight-charts';
 import {
+  AlignJustify,
   Eye,
   EyeOff,
   Layers,
   Maximize2,
+  TrendingUp,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
@@ -48,6 +50,20 @@ interface OverlayBox {
   labelColor: string;
 }
 
+interface OverlayLine {
+  id: string;
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+  stroke: string;
+  strokeWidth: number;
+  dashed: boolean;
+  label: string;
+  labelX: number;
+  labelY: number;
+}
+
 export const Deeepr2ChartWorkspace: React.FC<Props> = ({
   symbol,
   timeframe,
@@ -62,9 +78,12 @@ export const Deeepr2ChartWorkspace: React.FC<Props> = ({
   const volumeSeriesRef = useRef<ISeriesApi<'Histogram'> | null>(null);
   const priceLinesRef = useRef<Array<ReturnType<ISeriesApi<'Candlestick'>['createPriceLine']>>>([]);
 
+  const [showTrendlines, setShowTrendlines] = useState(true);
+  const [showSrLevels, setShowSrLevels] = useState(true);
   const [showSmcBoxes, setShowSmcBoxes] = useState(true);
   const [showTradeZoneBox, setShowTradeZoneBox] = useState(true);
   const [overlayBoxes, setOverlayBoxes] = useState<OverlayBox[]>([]);
+  const [overlayLines, setOverlayLines] = useState<OverlayLine[]>([]);
   const [crosshairBar, setCrosshairBar] = useState<OhlcCandle | null>(null);
   const [chartDims, setChartDims] = useState({ w: 800, h: 520 });
 
@@ -75,12 +94,14 @@ export const Deeepr2ChartWorkspace: React.FC<Props> = ({
     const series = candleSeriesRef.current;
     if (!chart || !series || clearChartMode || candles.length < 5) {
       setOverlayBoxes([]);
+      setOverlayLines([]);
       return;
     }
 
     const timeScale = chart.timeScale();
     const chartWidth = chartDims.w;
     const boxes: OverlayBox[] = [];
+    const lines: OverlayLine[] = [];
 
     const firstTime = candles[0].time as Time;
     const lastTime = candles[candles.length - 1].time as Time;
@@ -117,7 +138,35 @@ export const Deeepr2ChartWorkspace: React.FC<Props> = ({
       }
     }
 
-    // 2. Shaded Active / Planned Trade Risk-Reward Box (Red SL Zone + Green TP Zone)
+    // 2. Trendlines (Ascending Support & Descending Resistance)
+    if (showTrendlines && decision?.smcReport.trendlines) {
+      for (const tl of decision.smcReport.trendlines) {
+        const x1 = timeScale.timeToCoordinate(tl.startTime as Time);
+        const y1 = series.priceToCoordinate(tl.startPrice);
+        const x2 = timeScale.timeToCoordinate(tl.endTime as Time) ?? rightEdgeX;
+        const y2 = series.priceToCoordinate(tl.endPrice);
+        if (x1 === null || y1 === null || y2 === null) continue;
+
+        const isSupport = tl.kind === 'SUPPORT_ASCENDING';
+        const strokeColor = isSupport ? '#38bdf8' : '#f43f5e';
+
+        lines.push({
+          id: tl.id,
+          x1: Math.max(10, x1),
+          y1,
+          x2: Math.max(x1 + 30, Math.min(x2, rightEdgeX)),
+          y2,
+          stroke: strokeColor,
+          strokeWidth: tl.broken ? 1 : 2,
+          dashed: tl.broken,
+          label: tl.label,
+          labelX: Math.max(30, Math.min(x2 - 120, chartWidth - 140)),
+          labelY: y2 - 6,
+        });
+      }
+    }
+
+    // 3. Shaded Active / Planned Trade Risk-Reward Box (Red SL Zone + Green TP Zone)
     const slPrice = decision?.plan.stopLoss ?? null;
     const tp2Price = decision?.plan.tp2 ?? null;
     if (showTradeZoneBox && decision && slPrice !== null && tp2Price !== null) {
@@ -166,7 +215,8 @@ export const Deeepr2ChartWorkspace: React.FC<Props> = ({
     }
 
     setOverlayBoxes(boxes);
-  }, [candles, chartDims.w, clearChartMode, decision, showSmcBoxes, showTradeZoneBox, symbol, timeframe]);
+    setOverlayLines(lines);
+  }, [candles, chartDims.w, clearChartMode, decision, showSmcBoxes, showTradeZoneBox, showTrendlines, symbol, timeframe]);
 
   const recomputeRef = useRef(recomputeOverlays);
   useEffect(() => {
@@ -371,8 +421,21 @@ export const Deeepr2ChartWorkspace: React.FC<Props> = ({
     if (pdh) addLine(pdh.level, 'rgba(148, 163, 184, 0.55)', 'PDH', LineStyle.Dotted, 1);
     if (pdl) addLine(pdl.level, 'rgba(148, 163, 184, 0.55)', 'PDL', LineStyle.Dotted, 1);
 
+    // Key S/R levels from SMC Zones & Clusters
+    if (showSrLevels && decision.smcReport.keySrLevels) {
+      for (const sr of decision.smcReport.keySrLevels) {
+        if (sr.kind === 'SUPPORT') {
+          addLine(sr.level, '#38bdf8', `SUPPORT ${formatAssetPrice(sr.level, symbol)}`, LineStyle.Dotted, 1);
+        } else if (sr.kind === 'RESISTANCE') {
+          addLine(sr.level, '#f43f5e', `RESISTANCE ${formatAssetPrice(sr.level, symbol)}`, LineStyle.Dotted, 1);
+        } else if (sr.kind === 'POC') {
+          addLine(sr.level, '#facc15', `POC ${formatAssetPrice(sr.level, symbol)}`, LineStyle.Dotted, 1);
+        }
+      }
+    }
+
     recomputeOverlays();
-  }, [decision, clearChartMode, recomputeOverlays]);
+  }, [decision, clearChartMode, showSrLevels, symbol, recomputeOverlays]);
 
   const handleZoom = (factor: number) => {
     const ts = chartRef.current?.timeScale();
@@ -422,7 +485,31 @@ export const Deeepr2ChartWorkspace: React.FC<Props> = ({
           )}
         </div>
 
-        <div className="flex items-center gap-1.5">
+        <div className="flex items-center gap-1.5 flex-wrap">
+          <button
+            type="button"
+            onClick={() => setShowTrendlines((v) => !v)}
+            className={`px-2 py-1 rounded text-[11px] font-medium flex items-center gap-1 border transition ${
+              showTrendlines && !clearChartMode
+                ? 'bg-cyan-500/15 border-cyan-500/40 text-cyan-300'
+                : 'bg-slate-900 border-slate-700 text-slate-400'
+            }`}
+            title="Toggle Ascending Support & Descending Resistance Trendlines"
+          >
+            <TrendingUp className="w-3.5 h-3.5" /> Trendlines
+          </button>
+          <button
+            type="button"
+            onClick={() => setShowSrLevels((v) => !v)}
+            className={`px-2 py-1 rounded text-[11px] font-medium flex items-center gap-1 border transition ${
+              showSrLevels && !clearChartMode
+                ? 'bg-purple-500/15 border-purple-500/40 text-purple-300'
+                : 'bg-slate-900 border-slate-700 text-slate-400'
+            }`}
+            title="Toggle Key Support & Resistance Lines"
+          >
+            <AlignJustify className="w-3.5 h-3.5" /> S/R Levels
+          </button>
           <button
             type="button"
             onClick={() => setShowSmcBoxes((v) => !v)}
@@ -500,7 +587,7 @@ export const Deeepr2ChartWorkspace: React.FC<Props> = ({
           </div>
         )}
 
-        {visibleOverlayBoxes.length > 0 && (
+        {(visibleOverlayBoxes.length > 0 || (showTrendlines && !clearChartMode && overlayLines.length > 0)) && (
           <svg
             className="absolute inset-0 pointer-events-none"
             width={chartDims.w}
@@ -535,6 +622,30 @@ export const Deeepr2ChartWorkspace: React.FC<Props> = ({
                 </g>
               );
             })}
+
+            {showTrendlines && !clearChartMode && overlayLines.map((l) => (
+              <g key={l.id}>
+                <line
+                  x1={l.x1}
+                  y1={l.y1}
+                  x2={l.x2}
+                  y2={l.y2}
+                  stroke={l.stroke}
+                  strokeWidth={l.strokeWidth}
+                  strokeDasharray={l.dashed ? '4 4' : undefined}
+                />
+                <text
+                  x={l.labelX}
+                  y={l.labelY}
+                  fill={l.stroke}
+                  fontSize="10"
+                  fontFamily="monospace"
+                  fontWeight="600"
+                >
+                  {l.label}
+                </text>
+              </g>
+            ))}
           </svg>
         )}
       </div>

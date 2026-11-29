@@ -1,9 +1,11 @@
 import React from 'react';
 import {
+  Activity,
   AlertTriangle,
   ArrowDownRight,
   ArrowUpRight,
   Bell,
+  CheckCircle2,
   Clock,
   Lock,
   ShieldCheck,
@@ -196,6 +198,44 @@ export const Deeepr2RightPanel: React.FC<Props> = ({
           </div>
         </div>
 
+        {/* Intermarket Dynamic Flow (USDT.D for Crypto / DXY for Gold) */}
+        {decision.intermarket && (
+          <div className="bg-[#070a10] border border-[#1b2436] rounded-lg p-3 space-y-2">
+            <div className="flex items-center justify-between">
+              <span className="text-[11px] font-semibold text-slate-200 flex items-center gap-1.5">
+                <Activity className="w-3.5 h-3.5 text-cyan-400" />
+                {decision.intermarket.referenceIndexName}
+              </span>
+              <div className="flex items-center gap-1.5">
+                {decision.intermarket.referencePrice !== null && (
+                  <span className="font-mono font-bold text-slate-100 text-xs">
+                    {decision.intermarket.assetCategory === 'CRYPTO'
+                      ? `${decision.intermarket.referencePrice.toFixed(2)}%`
+                      : decision.intermarket.referencePrice.toFixed(2)}
+                  </span>
+                )}
+                <span
+                  className={`px-1.5 py-0.5 rounded text-[10px] font-bold border ${
+                    decision.intermarket.macroPermission === 'VETO_LONG' ||
+                    decision.intermarket.macroPermission === 'VETO_SHORT'
+                      ? 'bg-rose-500/20 text-rose-300 border-rose-500/40'
+                      : decision.intermarket.macroPermission === 'PERMIT_LONG' ||
+                        decision.intermarket.macroPermission === 'PERMIT_SHORT'
+                        ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
+                        : 'bg-slate-800 text-slate-400 border-slate-700'
+                  }`}
+                >
+                  {decision.intermarket.macroPermission.replace(/_/g, ' ')}
+                </span>
+              </div>
+            </div>
+
+            <div className="text-[11px] text-amber-200/90 bg-[#0b0f17] border border-[#1b2436] rounded p-2 leading-relaxed">
+              <b className="text-slate-300">Macro Flow:</b> {decision.intermarket.hinglishSummary}
+            </div>
+          </div>
+        )}
+
         {/* Exact Trade Parameters (Entry, SL, TP1/2/3, R:R, Size) */}
         <div className="bg-[#070a10] border border-[#1b2436] rounded-lg p-3 space-y-2">
           <div className="flex items-center justify-between text-[11px]">
@@ -361,11 +401,33 @@ export const Deeepr2RightPanel: React.FC<Props> = ({
             <div className="text-[11px] text-slate-300 mt-0.5">{plan.invalidationCondition}</div>
           </div>
 
-          <div className="pt-1.5 border-t border-[#1b2436]">
-            <div className="text-[10px] uppercase text-slate-400 font-semibold">
-              Institutional AI Reasoning
+          <div className="pt-2 border-t border-[#1b2436] space-y-1.5">
+            <div className="text-[10px] uppercase text-sky-400 font-semibold flex items-center gap-1">
+              <CheckCircle2 className="w-3.5 h-3.5 text-sky-400" /> Complete Institutional Trade Thesis & Reason
             </div>
-            <p className="text-[11px] text-slate-300 mt-0.5 leading-relaxed">
+            <div className="grid grid-cols-2 gap-1.5 text-[10px] font-mono">
+              <div className="bg-[#0b0f17] border border-[#1b2436] rounded px-2 py-1">
+                <span className="text-slate-500">Location: </span>
+                <span className={plan.locationValid ? 'text-emerald-300 font-semibold' : 'text-amber-300'}>
+                  {plan.locationType.replace(/_/g, ' ')}
+                </span>
+              </div>
+              <div className="bg-[#0b0f17] border border-[#1b2436] rounded px-2 py-1">
+                <span className="text-slate-500">1D Context: </span>
+                <span className="text-slate-200 font-semibold">{decision.smcReport.dailyContext}</span>
+              </div>
+              <div className="bg-[#0b0f17] border border-[#1b2436] rounded px-2 py-1">
+                <span className="text-slate-500">4H Bias: </span>
+                <span className="text-slate-200 font-semibold">{decision.smcReport.bias4H}</span>
+              </div>
+              <div className="bg-[#0b0f17] border border-[#1b2436] rounded px-2 py-1">
+                <span className="text-slate-500">Trigger: </span>
+                <span className={decision.verdict !== 'WAIT' ? 'text-emerald-300 font-semibold' : 'text-amber-300'}>
+                  {decision.verdict !== 'WAIT' ? 'CONFIRMED' : 'WAITING CANDLE'}
+                </span>
+              </div>
+            </div>
+            <p className="text-[11px] text-slate-300 leading-relaxed bg-[#0b0f17] border border-[#1b2436] rounded p-2.5">
               {plan.detailedReasoning}
             </p>
           </div>
