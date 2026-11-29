@@ -43,9 +43,11 @@ export async function fetchTrendReport(
   if (!forceRefresh && cached && Date.now() - cached.fetchedAtMs < CACHE_TTL_MS) {
     // Refresh live price from sharedQuoteStore if updated
     const liveQ = sharedQuoteStore.getQuote(TREND_ASSETS[asset].deeeprSymbol);
-    if (liveQ && liveQ.price > 0 && Math.abs(liveQ.price - cached.data.livePrice) > 0.0001) {
+    if (liveQ && typeof liveQ.price === 'number' && Number.isFinite(liveQ.price) && liveQ.price > 0) {
       cached.data.livePrice = liveQ.price;
-      cached.data.change24hPct = liveQ.change24hPct ?? cached.data.change24hPct;
+      if (typeof liveQ.change24h === 'number' && Number.isFinite(liveQ.change24h)) {
+        cached.data.change24hPct = Number(liveQ.change24h.toFixed(2));
+      }
     }
     return cached.data;
   }
@@ -56,15 +58,17 @@ export async function fetchTrendReport(
   // 1. Fetch real quote snapshot
   const quoteSnap = await fetchLiveQuoteSnapshot(config.deeeprSymbol);
   let livePrice = (quoteSnap.price && quoteSnap.price > 0) ? quoteSnap.price : 0;
-  let changePct = quoteSnap.change24hPct ?? 0;
+  let changePct = typeof quoteSnap.change24hPct === 'number' && Number.isFinite(quoteSnap.change24hPct)
+    ? quoteSnap.change24hPct
+    : 0;
   let changePts = 0;
 
   // Cross check with sharedQuoteStore
   const sharedQ = sharedQuoteStore.getQuote(config.deeeprSymbol);
-  if (sharedQ && sharedQ.price > 0) {
+  if (sharedQ && typeof sharedQ.price === 'number' && Number.isFinite(sharedQ.price) && sharedQ.price > 0) {
     livePrice = sharedQ.price;
-    if (sharedQ.change24hPct !== null && sharedQ.change24hPct !== undefined) {
-      changePct = sharedQ.change24hPct;
+    if (typeof sharedQ.change24h === 'number' && Number.isFinite(sharedQ.change24h)) {
+      changePct = sharedQ.change24h;
     }
   }
 

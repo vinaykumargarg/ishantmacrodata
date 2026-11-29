@@ -76,17 +76,23 @@ export const TrendAnalysisView: React.FC<Props> = ({ onNavigate: _onNavigate, in
 
   // Price lines refs to remove on re-render
   const priceLinesRef = useRef<any[]>([]);
+  const activeReqRef = useRef<number>(0);
 
   // Load Trend Report
   const loadReport = useCallback(async (asset: TrendAssetSymbol, force: boolean = false) => {
+    const reqId = ++activeReqRef.current;
     try {
       setLoading(true);
       const data = await fetchTrendReport(asset, force);
-      setReport(data);
+      if (reqId === activeReqRef.current) {
+        setReport(data);
+      }
     } catch (err) {
       console.error('[TrendAnalysisView] Failed to load trend report:', err);
     } finally {
-      setLoading(false);
+      if (reqId === activeReqRef.current) {
+        setLoading(false);
+      }
     }
   }, []);
 
@@ -100,20 +106,24 @@ export const TrendAnalysisView: React.FC<Props> = ({ onNavigate: _onNavigate, in
     const unsub = sharedQuoteStore.subscribe((quote) => {
       const deeeprSym = TREND_ASSETS[selectedAsset].deeeprSymbol;
       if (quote.symbol.toUpperCase() === deeeprSym.toUpperCase()) {
-        if (quote.price > 0 && report) {
+        if (typeof quote.price === 'number' && Number.isFinite(quote.price) && quote.price > 0) {
+          const nextChg =
+            typeof quote.change24h === 'number' && Number.isFinite(quote.change24h)
+              ? Number(quote.change24h.toFixed(2))
+              : undefined;
           setReport((prev) => {
             if (!prev) return prev;
             return {
               ...prev,
               livePrice: quote.price,
-              change24hPct: quote.change24hPct !== null ? quote.change24hPct : prev.change24hPct
+              change24hPct: nextChg !== undefined ? nextChg : prev.change24hPct
             };
           });
         }
       }
     });
     return () => unsub();
-  }, [selectedAsset, report]);
+  }, [selectedAsset]);
 
   // Auto Refresh Countdown Timer
   useEffect(() => {
@@ -379,8 +389,10 @@ export const TrendAnalysisView: React.FC<Props> = ({ onNavigate: _onNavigate, in
 
   const handleCopySummary = () => {
     if (!report) return;
+    const safeLive = typeof report.livePrice === 'number' && Number.isFinite(report.livePrice) ? report.livePrice : 0;
+    const safeChg = typeof report.change24hPct === 'number' && Number.isFinite(report.change24hPct) ? report.change24hPct : 0;
     const text = `AI TREND INTELLIGENCE 2.0 REPORT | ${report.asset} (${report.config.name})
-LIVE PRICE: $${report.livePrice.toLocaleString()} (${report.change24hPct >= 0 ? '+' : ''}${report.change24hPct}%)
+LIVE PRICE: $${safeLive.toLocaleString()} (${safeChg >= 0 ? '+' : ''}${safeChg.toFixed(2)}%)
 DOMINANT VERDICT: ${report.dominantVerdict} | REGIME: ${report.dominantRegime} | MOVE: ${report.currentMoveClassification}
 TREND STRENGTH SCORE: ${report.trendStrength.totalScore}/100 (${report.trendStrength.band})
 REVERSAL RISK: ${report.reversalRisk.level} (Score: ${report.reversalRisk.score})
@@ -567,8 +579,10 @@ ${langMode === 'hinglish' ? report.explanation.hinglishSummary : report.explanat
           const cfg = TREND_ASSETS[key];
           const isSelected = selectedAsset === key;
           const liveQ = sharedQuoteStore.getQuote(cfg.deeeprSymbol);
-          const p = (isSelected && report) ? report.livePrice : (liveQ?.price && liveQ.price > 0 ? liveQ.price : (key === 'BTC' ? 96500 : key === 'ETH' ? 3450 : key === 'XAUUSD' ? 2738 : key === 'XAGUSD' ? 31.8 : 71.4));
-          const chg = (isSelected && report) ? report.change24hPct : (liveQ?.change24hPct ?? 0);
+          const rawP = (isSelected && report) ? report.livePrice : (liveQ?.price && liveQ.price > 0 ? liveQ.price : (key === 'BTC' ? 64368 : key === 'ETH' ? 1817.5 : key === 'XAUUSD' ? 3863 : key === 'XAGUSD' ? 47.8 : 71.5));
+          const rawChg = (isSelected && report) ? report.change24hPct : (liveQ?.change24h ?? 0);
+          const p = typeof rawP === 'number' && Number.isFinite(rawP) ? rawP : 0;
+          const chg = typeof rawChg === 'number' && Number.isFinite(rawChg) ? rawChg : 0;
           const isPos = chg >= 0;
 
           return (
